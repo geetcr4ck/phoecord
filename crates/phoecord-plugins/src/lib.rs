@@ -404,6 +404,16 @@ pub const I18N: &[(&str, &str, &str)] = &[
         include_str!("../i18n/id/follow_user.ftl"),
     ),
     (
+        "font_loader",
+        "en",
+        include_str!("../i18n/en/font_loader.ftl"),
+    ),
+    (
+        "font_loader",
+        "ru",
+        include_str!("../i18n/ru/font_loader.ftl"),
+    ),
+    (
         "friend_invites",
         "en",
         include_str!("../i18n/en/friend_invites.ftl"),
@@ -5005,6 +5015,7 @@ fn build(observer: bool) -> Vec<Box<dyn Plugin>> {
         Box::new(no_typing_animation::NoTypingAnimation::new()),
         Box::new(fake_deafen),
         Box::new(follow_user),
+        Box::new(font_loader::FontLoader::new()),
         Box::new(anti_rickroll),
         Box::new(global_badges::GlobalBadges::new()),
         // Task 3.2.7: community pictures through the picture URL hook (2.3.8).
