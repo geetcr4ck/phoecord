@@ -28,19 +28,27 @@
 use crate::hook::{Hook as Detour, HookSet};
 use crate::log::Logger;
 use crate::theme::elements::{Face, Src};
+use phoecord_core::FontUpdate;
+use phoecord_transport::config::Paths;
+use phoecord_transport::fonts::{FONT_PLUGIN_ID, FontCache, FontSink, cache_root, families_in};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::SystemTime;
 
 /// The largest font file read. Noto Sans CJK, a collection of every CJK language, is about 20 MB.
 const LARGEST: u64 = 64 << 20;
 
-/// The main and code families the theme's faces give, `""` keeping Discord's.
+/// The active main and code families applied by detours, `""` keeping Discord's.
 static THEME: RwLock<(&'static str, &'static str)> = RwLock::new(("", ""));
-/// The families that become [`THEME`] when they are handed over.
-static NEXT: Mutex<(&'static str, &'static str)> = Mutex::new(("", ""));
-/// The font files read this run, by path, with the families each holds.
-static LOADED: Mutex<Vec<(PathBuf, Vec<String>)>> = Mutex::new(Vec::new());
+/// The families requested by the active theme's `@font-face` rules.
+static THEME_TARGET: Mutex<(&'static str, &'static str)> = Mutex::new(("", ""));
+/// The families requested by the font loader plugin, overriding [`THEME_TARGET`] per slot.
+static OVERRIDE_TARGET: Mutex<(&'static str, &'static str)> = Mutex::new(("", ""));
+type LoadedFont = (PathBuf, u64, Option<SystemTime>, Vec<String>);
+
+/// Font files read this run, tracked with size and mtime so overwritten paths reload.
+static LOADED: Mutex<Vec<LoadedFont>> = Mutex::new(Vec::new());
 /// Font files read and not yet handed to the text system.
 static PENDING: Mutex<Vec<&'static [u8]>> = Mutex::new(Vec::new());
 /// Whether [`PENDING`] holds any or the families changed, read without the lock.
@@ -115,13 +123,142 @@ pub(crate) fn waiting() -> bool {
     WAITING.load(Ordering::Acquire)
 }
 
+/// Picks the plugin override when set, otherwise falls back to the theme family.
+fn pick(over: &'static str, theme: &'static str) -> &'static str {
+    if !over.is_empty() { over } else { theme }
+}
+
+fn effective_target() -> (&'static str, &'static str) {
+    let theme = *THEME_TARGET.lock().unwrap_or_else(PoisonError::into_inner);
+    let over = *OVERRIDE_TARGET
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    (pick(over.0, theme.0), pick(over.1, theme.1))
+}
+
+/// Keeps font hooks active until resets finish flushing GPUI's cache inside `hand_over`.
+fn hook_wanted() -> bool {
+    effective_target() != ("", "") || waiting()
+}
+
+fn can_hand_over() -> bool {
+    ADD.load(Ordering::Acquire) != 0 && super::FOUND.get().is_some()
+}
+
+fn apply_target(hand_over_ready: bool, log: &Logger) {
+    let effective = effective_target();
+    if !hand_over_ready {
+        // No `add_fonts`, or no container layout to call it in: the families change at once.
+        *THEME.write().unwrap_or_else(PoisonError::into_inner) = effective;
+    } else if *THEME.read().unwrap_or_else(PoisonError::into_inner) != effective {
+        WAITING.store(true, Ordering::Release);
+    }
+    if let Err(why) = hook(hook_wanted()) {
+        log.log(&format!("element rules: @font-face off ({why})"));
+    }
+}
+
+/// Sets plugin font overrides (`None` reverts that slot to the active theme family).
+/// File paths must resolve inside the plugin font cache directory.
+pub(crate) fn set_override(
+    main: Option<(&str, &[PathBuf])>,
+    mono: Option<(&str, &[PathBuf])>,
+    log: &Logger,
+) {
+    set_override_with(main, mono, can_hand_over(), log);
+}
+
+fn set_override_with(
+    main: Option<(&str, &[PathBuf])>,
+    mono: Option<(&str, &[PathBuf])>,
+    hand_over_ready: bool,
+    log: &Logger,
+) {
+    let cache_dir = cache_root(&Paths::resolve().data);
+    let load_slot = |slot: Option<(&str, &[PathBuf])>, label: &str| -> &'static str {
+        let Some((family, paths)) = slot else {
+            return "";
+        };
+        let family = family.trim();
+        if family.is_empty() {
+            return "";
+        }
+        for path in paths {
+            if let Err(why) = load_from_cache(path, &cache_dir) {
+                log.log(&format!("element rules: {label} font override off ({why})"));
+                return "";
+            }
+        }
+        crate::hooks::element::intern(family).unwrap_or("")
+    };
+    let next = (load_slot(main, "main"), load_slot(mono, "mono"));
+    *OVERRIDE_TARGET
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = next;
+    apply_target(hand_over_ready, log);
+}
+
+/// Loader-side [`FontSink`] backed by the plugin font cache and GPUI font hooks.
+pub struct LoaderFontSink;
+
+impl FontSink for LoaderFontSink {
+    fn has_cached(&self, plugin: &str, slug: &str) -> bool {
+        plugin == FONT_PLUGIN_ID && FontCache::new(cache_root(&Paths::resolve().data)).has(slug)
+    }
+
+    fn apply(&self, plugin: &str, update: FontUpdate) -> Result<(), String> {
+        if plugin != FONT_PLUGIN_ID {
+            return Err(format!("plugin {plugin:?} cannot apply fonts"));
+        }
+        if let Some(why) = super::unusable() {
+            return Err(format!("element rules unavailable ({why})"));
+        }
+        if RESOLVE.load(Ordering::Acquire) == 0 {
+            return Err("resolve_font was not located".to_owned());
+        }
+        if ADD.load(Ordering::Acquire) == 0 {
+            return Err("add_fonts was not located".to_owned());
+        }
+        let cache = FontCache::new(cache_root(&Paths::resolve().data));
+        let resolve_slot = |pack: Option<phoecord_core::FontPack>| {
+            let Some(pack) = pack else {
+                return Ok(None);
+            };
+            let cached = if pack.files.is_empty() {
+                cache.read(&pack.slug)?
+            } else {
+                cache.write(&pack)?
+            };
+            let paths = cache.paths(&cached)?;
+            Ok::<_, String>(Some((cached.family, paths)))
+        };
+        let main = resolve_slot(update.main)?;
+        let mono = resolve_slot(update.mono)?;
+        let log = Logger::from_env();
+        set_override(
+            main.as_ref().map(|(f, p)| (f.as_str(), p.as_slice())),
+            mono.as_ref().map(|(f, p)| (f.as_str(), p.as_slice())),
+            &log,
+        );
+        super::sync_fonts(&log);
+        Ok(())
+    }
+
+    fn clear(&self, plugin: &str) {
+        if plugin != FONT_PLUGIN_ID {
+            return;
+        }
+        let log = Logger::from_env();
+        set_override(None, None, &log);
+        super::sync_fonts(&log);
+    }
+}
+
 /// Reads the files of `faces` and sets the families they make Discord's stand for: `local()`
 /// names a family, a `url()` face named for one of Discord's families stands for the one family
 /// in its file. `dir` is the theme file's folder.
 pub(super) fn apply(faces: &[Face], dir: Option<&Path>, log: &Logger) {
-    let themes = phoecord_transport::config::Paths::resolve()
-        .data
-        .join("themes");
+    let themes = Paths::resolve().data.join("themes");
     let roots = [dir.map(Path::to_path_buf), Some(themes)];
     let mut theme = ("", "");
     for face in faces {
@@ -168,17 +305,8 @@ pub(super) fn apply(faces: &[Face], dir: Option<&Path>, log: &Logger) {
             *slot = crate::hooks::element::intern(family.trim()).unwrap_or("");
         }
     }
-    *NEXT.lock().unwrap_or_else(PoisonError::into_inner) = theme;
-    if ADD.load(Ordering::Acquire) == 0 || super::FOUND.get().is_none() {
-        // No `add_fonts`, or no container layout to call it in: the families change at once.
-        *THEME.write().unwrap_or_else(PoisonError::into_inner) = theme;
-    } else if *THEME.read().unwrap_or_else(PoisonError::into_inner) != theme {
-        WAITING.store(true, Ordering::Release);
-    }
-    let wanted = theme != ("", "") || waiting();
-    if let Err(why) = hook(wanted) {
-        log.log(&format!("element rules: @font-face off ({why})"));
-    }
+    *THEME_TARGET.lock().unwrap_or_else(PoisonError::into_inner) = theme;
+    apply_target(can_hand_over(), log);
 }
 
 /// Puts the `resolve_font` detour and the names' in or takes them out.
@@ -222,7 +350,7 @@ fn hook(wanted: bool) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
-/// Reads the font file `url`, inside one of `roots`, once per path: the families it holds.
+/// Reads the font file `url`, inside one of `roots`, reloading if size or mtime changed.
 fn load(url: &str, roots: &[Option<PathBuf>]) -> Result<Vec<String>, String> {
     // Before anything looks for the file: looking is what reaches the other computer.
     if crate::theme::is_network_path(url) {
@@ -239,17 +367,39 @@ fn load(url: &str, roots: &[Option<PathBuf>]) -> Result<Vec<String>, String> {
         .ok_or_else(|| {
             format!("no font file {url} next to the theme or in PhoeCord's themes folder")
         })?;
+    load_at(path)
+}
+
+fn load_from_cache(path: &Path, cache_dir: &Path) -> Result<Vec<String>, String> {
+    let raw = path.to_string_lossy();
+    if crate::theme::is_network_path(&raw) {
+        return Err(format!("{raw} is on another computer"));
+    }
+    let root =
+        std::fs::canonicalize(cache_dir).map_err(|e| format!("{}: {e}", cache_dir.display()))?;
+    let canon = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !canon.starts_with(&root) || !canon.is_file() {
+        return Err(format!("{} is outside the font cache", path.display()));
+    }
+    load_at(canon)
+}
+
+fn load_at(path: PathBuf) -> Result<Vec<String>, String> {
+    let failed = |err: &dyn std::fmt::Display| format!("{}: {err}", path.display());
+    let meta = std::fs::metadata(&path).map_err(|e| failed(&e))?;
+    let size = meta.len();
+    let mtime = meta.modified().ok();
     let known = LOADED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .iter()
-        .find(|(known, _)| *known == path)
-        .map(|(_, families)| families.clone());
+        .find(|(known, known_size, known_mtime, _)| {
+            *known == path && *known_size == size && *known_mtime == mtime
+        })
+        .map(|(_, _, _, families)| families.clone());
     if let Some(families) = known {
         return Ok(families);
     }
-    let failed = |err: &dyn std::fmt::Display| format!("{}: {err}", path.display());
-    let size = std::fs::metadata(&path).map_err(|e| failed(&e))?.len();
     if size > LARGEST {
         return Err(failed(&format_args!("larger than {} MiB", LARGEST >> 20)));
     }
@@ -258,10 +408,15 @@ fn load(url: &str, roots: &[Option<PathBuf>]) -> Result<Vec<String>, String> {
     if families.is_empty() {
         return Err(failed(&"not a font file"));
     }
-    LOADED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push((path, families.clone()));
+    let mut loaded = LOADED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(entry) = loaded.iter_mut().find(|(known, _, _, _)| *known == path) {
+        entry.1 = size;
+        entry.2 = mtime;
+        entry.3 = families.clone();
+    } else {
+        loaded.push((path, size, mtime, families.clone()));
+    }
+    drop(loaded);
     PENDING
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -282,8 +437,7 @@ pub(crate) fn hand_over() {
     }
     let mut fonts = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
     WAITING.store(false, Ordering::Release);
-    *THEME.write().unwrap_or_else(PoisonError::into_inner) =
-        *NEXT.lock().unwrap_or_else(PoisonError::into_inner);
+    *THEME.write().unwrap_or_else(PoisonError::into_inner) = effective_target();
     let alloc = super::layout::builders()
         .and_then(|b| b.styling)
         .map(|s| s.alloc);
@@ -392,80 +546,13 @@ unsafe fn stand_in(family: usize) {
     });
 }
 
-/// The family each face of a font file is known by, its typographic family (name 16) where it has
-/// one and else its family (name 1), in English where it is written in several. A file that does
-/// not read as one holds none.
-fn families_in(file: &[u8]) -> Vec<String> {
-    const FACES: usize = 256;
-    let word = |at: usize| {
-        Some(u16::from_be_bytes(
-            file.get(at..at.checked_add(2)?)?.try_into().ok()?,
-        ))
-    };
-    let long = |at: usize| {
-        Some(u32::from_be_bytes(file.get(at..at.checked_add(4)?)?.try_into().ok()?) as usize)
-    };
-    let family = |face: usize| -> Option<String> {
-        let mut records = (0..usize::from(word(face + 4)?)).map(|index| face + 12 + 16 * index);
-        let name = long(records.find(|&at| file.get(at..at + 4) == Some(b"name"))? + 8)?;
-        let strings = name.checked_add(usize::from(word(name + 4)?))?;
-        let mut best = None::<(u8, String)>;
-        for at in (0..usize::from(word(name + 2)?)).map(|index| name + 6 + 12 * index) {
-            let [platform, encoding, language, id, len, offset] =
-                [0, 2, 4, 6, 8, 10].map(|field| word(at + field).unwrap_or(u16::MAX));
-            let start = strings + usize::from(offset);
-            let Some(bytes) = file
-                .get(start..start + usize::from(len))
-                .filter(|_| id == 1 || id == 16)
-            else {
-                continue;
-            };
-            let text = match (platform, encoding) {
-                (0 | 3, _) => {
-                    let units = bytes
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|&unit| u16::from_be_bytes(unit));
-                    String::from_utf16(&units.collect::<Vec<_>>()).ok()
-                }
-                (1, 0) if bytes.is_ascii() => Some(String::from_utf8_lossy(bytes).into_owned()),
-                _ => None,
-            };
-            let english = match platform {
-                0 => true,
-                3 => language == 0x409,
-                _ => language == 0,
-            };
-            let rank = u8::from(id == 16) * 2 + u8::from(english);
-            if let Some(text) = text.filter(|text| !text.trim().is_empty())
-                && best.as_ref().is_none_or(|(known, _)| rank > *known)
-            {
-                best = Some((rank, text));
-            }
-        }
-        best.map(|(_, text)| text)
-    };
-    let faces = if file.starts_with(b"ttcf") {
-        let count = long(8).map_or(0, |count| count.min(FACES));
-        (0..count)
-            .filter_map(|index| long(12 + 4 * index))
-            .collect()
-    } else {
-        vec![0]
-    };
-    let mut families = Vec::new();
-    for found in faces.into_iter().filter_map(family) {
-        if !families.contains(&found) {
-            families.push(found);
-        }
-    }
-    families
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn set_waiting(value: bool) {
+        WAITING.store(value, Ordering::Release);
+    }
 
     #[test]
     fn discords_families_are_known_by_their_start() {
@@ -478,6 +565,7 @@ mod tests {
     /// The name font's detour puts the theme's family in what the original wrote.
     #[test]
     fn a_names_font_is_the_themes() {
+        let _guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         unsafe extern "C" fn discords(out: usize, _: usize, _: usize, _: usize) -> usize {
             let family = "gg sans";
             // SAFETY: the test's `out`.
@@ -556,5 +644,150 @@ mod tests {
         file.extend(strings);
         assert_eq!(families_in(&file), ["Typo"]);
         assert_eq!(families_in(&file[..40]), Vec::<String>::new());
+    }
+
+    pub(crate) static LOCK: Mutex<()> = Mutex::new(());
+
+    fn reset_state() {
+        *THEME.write().unwrap_or_else(PoisonError::into_inner) = ("", "");
+        *THEME_TARGET.lock().unwrap_or_else(PoisonError::into_inner) = ("", "");
+        *OVERRIDE_TARGET
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = ("", "");
+        LOADED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        PENDING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        WAITING.store(false, Ordering::Release);
+        ADD.store(0, Ordering::Release);
+        RESOLVE.store(0, Ordering::Release);
+    }
+
+    fn sfnt_with_family(family: &str) -> Vec<u8> {
+        let text: Vec<u8> = family.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        let mut file = vec![0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        file.extend(b"name");
+        file.extend([0; 4]);
+        file.extend(28_u32.to_be_bytes());
+        file.extend([0; 4]);
+        file.extend([0, 0, 0, 1]);
+        file.extend(18_u16.to_be_bytes());
+        let len = u16::try_from(text.len()).expect("len");
+        for field in [3_u16, 1, 0x409, 1, len, 0] {
+            file.extend(field.to_be_bytes());
+        }
+        file.extend(text);
+        file
+    }
+
+    #[test]
+    fn plugin_override_layers_over_theme_and_reverts_on_clear() {
+        let _guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        reset_state();
+        let log = Logger::from_env();
+
+        *THEME_TARGET.lock().unwrap() = ("Figtree", "DM Mono");
+        apply_target(true, &log);
+        assert_eq!(effective_target(), ("Figtree", "DM Mono"));
+        assert!(waiting());
+        *THEME.write().unwrap() = effective_target();
+        WAITING.store(false, Ordering::Release);
+
+        set_override_with(Some(("Inter", &[])), None, true, &log);
+        assert_eq!(effective_target(), ("Inter", "DM Mono"));
+        assert!(waiting());
+        *THEME.write().unwrap() = effective_target();
+        WAITING.store(false, Ordering::Release);
+
+        set_override_with(Some(("Inter", &[])), Some(("Inter", &[])), true, &log);
+        assert_eq!(effective_target(), ("Inter", "Inter"));
+        assert!(waiting());
+        *THEME.write().unwrap() = effective_target();
+        WAITING.store(false, Ordering::Release);
+
+        set_override_with(None, None, true, &log);
+        assert_eq!(effective_target(), ("Figtree", "DM Mono"));
+        assert!(waiting());
+        *THEME.write().unwrap() = effective_target();
+        WAITING.store(false, Ordering::Release);
+
+        *THEME_TARGET.lock().unwrap() = ("", "");
+        apply_target(true, &log);
+        assert_eq!(effective_target(), ("", ""));
+        assert!(waiting());
+        reset_state();
+    }
+
+    #[test]
+    fn loaded_cache_reloads_when_file_size_or_mtime_changes_but_not_when_unchanged() {
+        let _guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        reset_state();
+        let dir = tempfile::tempdir().unwrap();
+        let font_path = dir.path().join("face.ttf");
+        std::fs::write(&font_path, sfnt_with_family("Alpha")).unwrap();
+        let roots = [Some(dir.path().to_path_buf())];
+
+        assert_eq!(load("face.ttf", &roots).unwrap(), vec!["Alpha"]);
+        assert_eq!(PENDING.lock().unwrap().len(), 1);
+
+        // Unchanged file must not be read or leaked again.
+        assert_eq!(load("face.ttf", &roots).unwrap(), vec!["Alpha"]);
+        assert_eq!(PENDING.lock().unwrap().len(), 1);
+
+        // Different size triggers reload.
+        std::fs::write(&font_path, sfnt_with_family("AlphaWide")).unwrap();
+        assert_eq!(load("face.ttf", &roots).unwrap(), vec!["AlphaWide"]);
+        assert_eq!(PENDING.lock().unwrap().len(), 2);
+
+        // Same size with newer mtime triggers reload.
+        let same_size = sfnt_with_family("Beta_Wide");
+        assert_eq!(same_size.len(), sfnt_with_family("AlphaWide").len());
+        std::fs::write(&font_path, same_size).unwrap();
+        let file = std::fs::File::options()
+            .write(true)
+            .open(&font_path)
+            .unwrap();
+        file.set_modified(SystemTime::now() + std::time::Duration::from_secs(5))
+            .unwrap();
+        drop(file);
+        assert_eq!(load("face.ttf", &roots).unwrap(), vec!["Beta_Wide"]);
+        assert_eq!(PENDING.lock().unwrap().len(), 3);
+        reset_state();
+    }
+
+    #[test]
+    fn reset_keeps_resolve_hook_until_hand_over_flushes_cache() {
+        let _guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        reset_state();
+        assert!(!hook_wanted());
+
+        *THEME_TARGET.lock().unwrap() = ("Inter", "");
+        assert!(hook_wanted());
+
+        // Reset leaves WAITING set until hand_over clears it after flushing GPUI's cache.
+        *THEME_TARGET.lock().unwrap() = ("", "");
+        WAITING.store(true, Ordering::Release);
+        assert!(hook_wanted());
+
+        WAITING.store(false, Ordering::Release);
+        assert!(!hook_wanted());
+        reset_state();
+    }
+
+    #[test]
+    fn loader_font_sink_refuses_foreign_plugin_and_unready_hooks() {
+        let _guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        reset_state();
+        let sink = LoaderFontSink;
+        assert!(!sink.has_cached("other_plugin", "inter-reg-v1"));
+        assert!(sink.apply("other_plugin", FontUpdate::default()).is_err());
+        assert!(sink.apply(FONT_PLUGIN_ID, FontUpdate::default()).is_err());
+        assert_eq!(effective_target(), ("", ""));
+        assert!(!waiting());
+        reset_state();
     }
 }
