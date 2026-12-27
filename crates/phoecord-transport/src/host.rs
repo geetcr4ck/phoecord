@@ -4,12 +4,15 @@
 use crate::account::Account;
 use crate::client_link::{Asked, ClientLinkSink, NoClientLinks};
 use crate::config::Config;
+use crate::fonts::{FontSink, NoFonts};
 use crate::message_command::{MessageCommandSink, NoMessageCommands};
 use crate::modal::{ModalSink, NoModals};
 use crate::streamer_mode::{NoStreamerMode, StreamerModeSink};
 use crate::timers::Timers;
 use phoecord_core::client_link::ClientLink;
-use phoecord_core::{ChainHost, FilePart, Host, HostResponse, MessageCommand, Modal, Val};
+use phoecord_core::{
+    ChainHost, FilePart, FontUpdate, Host, HostResponse, MessageCommand, Modal, Val,
+};
 use phoecord_i18n::PluginStrings;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -417,6 +420,11 @@ pub struct Shared {
     /// [`NoStreamerMode`] until a host inside the client puts its own here. The observer behind
     /// the proxy may have one too: the switch is the client's own state, not the wire's.
     pub streamer_mode: Arc<dyn StreamerModeSink>,
+    /// Where `Host::font_cache_has` and `Host::apply_fonts` reach the cache and client font hook.
+    pub fonts: Arc<dyn FontSink>,
+    /// Shared with the owning [`crate::Engine`] on writable hosts so `Host::set_setting` is visible
+    /// without waiting for a config file reload.
+    pub live_config: Option<Arc<RwLock<Arc<Config>>>>,
     /// A host that only lets plugins learn (task 2.4.28): nothing is written to disk, nothing is
     /// scheduled and no plugin is switched. Set by [`Shared::read_only`] alone.
     read_only: bool,
@@ -585,6 +593,8 @@ impl Shared {
             message_commands: Arc::new(NoMessageCommands),
             client_links: Arc::new(NoClientLinks),
             streamer_mode: Arc::new(NoStreamerMode),
+            fonts: Arc::new(NoFonts),
+            live_config: None,
             read_only: false,
         }
     }
@@ -891,6 +901,14 @@ impl Host for ProxyHost<'_> {
         self.shared.streamer_mode.set(&self.plugin, on)
     }
 
+    fn font_cache_has(&self, slug: &str) -> bool {
+        self.shared.fonts.has_cached(&self.plugin, slug)
+    }
+
+    fn apply_fonts(&mut self, update: FontUpdate) -> Result<(), String> {
+        self.shared.fonts.apply(&self.plugin, update)
+    }
+
     fn notify(&mut self, title: &str, body: &str) {
         let ok = self
             .shared
@@ -963,12 +981,14 @@ impl Host for ProxyHost<'_> {
         let value = crate::config::toml_of(&value)
             .ok_or_else(|| format!("{key}: not a value a setting can hold"))?;
         let plugin = self.plugin.clone();
-        self.shared
-            .persist(|cfg| {
-                cfg.set_plugin_setting(&plugin, key, value)
-                    .map_err(|e| format!("{e:#}"))
-            })
-            .map(drop)
+        let updated = self.shared.persist(|cfg| {
+            cfg.set_plugin_setting(&plugin, key, value)
+                .map_err(|e| format!("{e:#}"))
+        })?;
+        if let Some(live) = &self.shared.live_config {
+            *live.write().unwrap() = Arc::new(updated);
+        }
+        Ok(())
     }
 
     fn guild_emojis(&self, guild_id: u64) -> Vec<u64> {

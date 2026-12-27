@@ -26,6 +26,7 @@ pub mod account;
 pub mod client_link;
 pub mod config;
 pub mod dev;
+pub mod fonts;
 pub mod full_ready;
 pub mod host;
 pub mod menu;
@@ -110,7 +111,7 @@ pub struct Effects {
 pub struct Engine {
     pub shared: Shared,
     pub chain: Chain,
-    config: RwLock<Arc<Config>>,
+    config: Arc<RwLock<Arc<Config>>>,
     /// Keeps the chain's dynamic segment in step with `data/plugins/` (WASM packages).
     pub(crate) packages: Mutex<Option<PackageSet>>,
     /// An observer's allowlist (task 2.4.28): when set, only these plugins can ever run, whatever
@@ -135,11 +136,15 @@ impl Engine {
         Engine::build(chain, shared, cfg, Some(only))
     }
 
-    fn build(chain: Chain, shared: Shared, cfg: Config, only: Option<Vec<String>>) -> Engine {
+    fn build(chain: Chain, mut shared: Shared, cfg: Config, only: Option<Vec<String>>) -> Engine {
+        let config = Arc::new(RwLock::new(Arc::new(Config::default())));
+        if !shared.is_read_only() {
+            shared.live_config = Some(config.clone());
+        }
         let engine = Engine {
             shared,
             chain,
-            config: RwLock::new(Arc::new(Config::default())),
+            config,
             packages: Mutex::new(None),
             only,
             translate_cleanup: OnceLock::new(),
@@ -162,10 +167,19 @@ impl Engine {
     pub fn apply(&self, cfg: Config) {
         let disabling_translate =
             !cfg.is_enabled(TRANSLATE) && self.chain.enabled_ids().iter().any(|id| id == TRANSLATE);
+        let clear_fonts = !self.shared.is_read_only()
+            && self
+                .only
+                .as_ref()
+                .is_none_or(|only| only.iter().any(|id| id == fonts::FONT_PLUGIN_ID))
+            && !cfg.is_enabled(fonts::FONT_PLUGIN_ID);
         self.set_enabled_from(&cfg);
         *self.config.write().unwrap() = Arc::new(cfg);
         if disabling_translate && let Some(cleanup) = self.translate_cleanup.get() {
             (cleanup.disable)();
+        }
+        if clear_fonts {
+            self.shared.fonts.clear(fonts::FONT_PLUGIN_ID);
         }
     }
 
