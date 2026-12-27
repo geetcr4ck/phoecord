@@ -256,6 +256,7 @@ plugin-desc-no_system_badge = Görev çubuğu düğmesinde ve tepsi simgesinde o
 plugin-desc-plain_folder_icon = Kapalı klasörü küçük sunucu simgeleri yerine açık klasörün simgesiyle, kendi renginde gösterir (Phoenix, yeniden başlatma gerekir)
 plugin-desc-horizontal_server_list = Sunucu listesini solda değil, pencerenin üst veya alt kenarı boyunca yan yana gösterir (Phoenix, yeniden başlatma gerekir)
 plugin-desc-better_folders = Açık sunucu klasörü, sunucularını sunucu listesinin yanında ayrı bir sütunda gösterir (Phoenix, yeniden başlatma gerekir)
+plugin-desc-font_loader = Arayüz ve kod bloklarının yazı tiplerini değiştirmek için Google Fonts'ta ara veya tam bir aile adı yaz (Phoenix)
 plugin-desc-sticker_server_icons = Çıkartma seçici, Discord'un boş bıraktığı yerlerde sunucu simgelerini gösterir (Phoenix, yeniden başlatma gerekir)
 plugin-desc-mention_avatars = Mesajlardaki @bahsetmelerin yanında kullanıcının avatarını gösterir (Phoenix, yeniden başlatma gerekir)
 plugin-desc-no_mosaic = Mesajdaki resimleri ızgara yerine alt alta gösterir (Phoenix, yeniden başlatma gerekir)
@@ -1191,6 +1192,7 @@ phoenix-sidebar-experiments = Deneyler
 phoenix-sidebar-sessions = Oturumlar
 phoenix-sidebar-implicit = Örtük arkadaşlar
 phoenix-sidebar-quests = QuestMaster
+phoenix-sidebar-font-loader = FontLoader
 
 # Phoenix: what plugins add to a profile (task 2.3.14)
 phoenix-profile-connections = Bağlantılar

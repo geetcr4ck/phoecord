@@ -256,6 +256,7 @@ plugin-desc-no_system_badge = Tanpa badge belum dibaca di tombol taskbar atau ik
 plugin-desc-plain_folder_icon = Folder tertutup digambar sebagai ikon folder berwarna alih-alih tumpukan ikon server kecil (Phoenix, perlu restart)
 plugin-desc-horizontal_server_list = Daftar server berjajar di atas atau bawah jendela alih-alih di sisi kiri (Phoenix, perlu restart)
 plugin-desc-better_folders = Folder server yang terbuka menampilkan servernya di kolom tersendiri di samping daftar server (Phoenix, perlu restart)
+plugin-desc-font_loader = Cari di Google Fonts atau masukkan nama keluarga font yang tepat untuk mengubah font antarmuka dan blok kode (Phoenix)
 plugin-desc-sticker_server_icons = Picker sticker menampilkan ikon server pada bagian yang dibiarkan kosong oleh Discord (Phoenix, perlu restart)
 plugin-desc-mention_avatars = Avatar pengguna tampil di samping @mention mereka pada pesan (Phoenix, perlu restart)
 plugin-desc-no_mosaic = Gambar pada pesan tersusun ke bawah satu per satu alih-alih grid (Phoenix, perlu restart)
@@ -1192,6 +1193,7 @@ phoenix-sidebar-experiments = Eksperimen
 phoenix-sidebar-sessions = Sesi
 phoenix-sidebar-implicit = Teman Tersirat
 phoenix-sidebar-quests = QuestMaster
+phoenix-sidebar-font-loader = FontLoader
 
 # Phoenix: what plugins add to a profile (task 2.3.14)
 phoenix-profile-connections = Koneksi

@@ -15,7 +15,13 @@ pub fn cache_root(data_dir: &Path) -> PathBuf {
 
 /// Family name for each SFNT face, preferring typographic family (ID 16) over ID 1 and English.
 /// Reads up to 256 faces in a `ttcf` collection; malformed data yields an empty list.
+/// A single-face file must start with a known SFNT scaler tag, so arbitrary bytes
+/// carrying a fake `name` table are rejected before Discord ever sees them.
 pub fn families_in(file: &[u8]) -> Vec<String> {
+    const SFNT_SCALER_TAGS: [&[u8]; 4] = [b"\x00\x01\x00\x00", b"OTTO", b"true", b"typ1"];
+    if !file.starts_with(b"ttcf") && !SFNT_SCALER_TAGS.iter().any(|tag| file.starts_with(tag)) {
+        return Vec::new();
+    }
     const FACES: usize = 256;
     let word = |at: usize| {
         Some(u16::from_be_bytes(
@@ -545,6 +551,27 @@ mod tests {
             &font[..32],
         ] {
             assert!(families_in(bad).is_empty(), "len={}", bad.len());
+        }
+    }
+
+    #[test]
+    fn families_in_rejects_bogus_magic_with_valid_name_table() {
+        let mut bogus = sfnt_with_family("Inter");
+        bogus[0..4].copy_from_slice(b"XXXX");
+        assert!(families_in(&bogus).is_empty());
+        let err = validate_pack_files(&[FontFile {
+            name: "Inter-400.ttf".into(),
+            bytes: bogus,
+        }])
+        .unwrap_err();
+        assert!(
+            err.contains("does not contain a readable SFNT family name"),
+            "err={err}"
+        );
+        for tag in [b"OTTO", b"true", b"typ1"] {
+            let mut face = sfnt_with_family("Inter");
+            face[0..4].copy_from_slice(tag);
+            assert_eq!(families_in(&face), vec!["Inter"], "tag {tag:?}");
         }
     }
 

@@ -414,6 +414,26 @@ pub const I18N: &[(&str, &str, &str)] = &[
         include_str!("../i18n/ru/font_loader.ftl"),
     ),
     (
+        "font_loader",
+        "pl",
+        include_str!("../i18n/pl/font_loader.ftl"),
+    ),
+    (
+        "font_loader",
+        "es",
+        include_str!("../i18n/es/font_loader.ftl"),
+    ),
+    (
+        "font_loader",
+        "tr",
+        include_str!("../i18n/tr/font_loader.ftl"),
+    ),
+    (
+        "font_loader",
+        "id",
+        include_str!("../i18n/id/font_loader.ftl"),
+    ),
+    (
         "friend_invites",
         "en",
         include_str!("../i18n/en/friend_invites.ftl"),

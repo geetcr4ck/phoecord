@@ -69,6 +69,7 @@ export const PAGE: TPage = {
             ["[SpotifyControls](/plugins/SpotifyControls)", "Spotify", ["Your clicks on the player's buttons", "Ваши нажатия на кнопки плеера", "Oynatıcı düğmelerine tıklamaların"]],
             ["[FixEmbeds](/plugins/FixEmbeds)", ["mirrors of X, Instagram and TikTok", "зеркала X, Instagram и TikTok", "X, Instagram ve TikTok aynaları"], ["The links you receive, only with the preview setting for other people's links on (since 1.6.0)", "Ссылки, которые вам прислали, только если включены превью чужих ссылок (с 1.6.0)", "Aldığın bağlantılar, yalnızca başkalarının bağlantıları için önizleme ayarı açıksa (1.6.0'dan beri)"]],
             ["[petpet](/plugins/petpet), [oneko](/plugins/oneko)", "GitHub", ["Their pictures", "Их картинки", "Resimleri"]],
+            ["[FontLoader](/plugins/FontLoader)", "`fonts.google.com`, `fonts.googleapis.com`, `fonts.gstatic.com`", ["Your search text and the font name, only when you search or apply, and your IP address", "Текст вашего поиска и название шрифта, только когда вы ищете или применяете, и ваш IP-адрес", "Arama yazın ve yazı tipinin adı, yalnızca aradığında veya uyguladığında, ve IP adresin"]],
           ],
         } },
         { p: [

@@ -257,6 +257,7 @@ plugin-desc-no_system_badge = Sin insignia de no leídos en el botón de la barr
 plugin-desc-plain_folder_icon = Una carpeta contraída dibujada como el glifo de carpeta de una abierta, en su color, en lugar de los pequeños iconos de servidor (Phoenix, hace falta reiniciar)
 plugin-desc-horizontal_server_list = La lista de servidores en fila en la parte de arriba o de abajo de la ventana en lugar de a la izquierda (Phoenix, hace falta reiniciar)
 plugin-desc-better_folders = Una carpeta abierta muestra sus servidores en su propia columna junto a la lista de servidores (Phoenix, hace falta reiniciar)
+plugin-desc-font_loader = Busca en Google Fonts o escribe el nombre exacto de una familia para cambiar las fuentes de la interfaz y de los bloques de código (Phoenix)
 plugin-desc-sticker_server_icons = El selector de stickers muestra los iconos de servidor donde Discord deja huecos vacíos (Phoenix, hace falta reiniciar)
 plugin-desc-mention_avatars = El avatar de un usuario junto a su @mención en los mensajes (Phoenix, hace falta reiniciar)
 plugin-desc-no_mosaic = Las imágenes de un mensaje una debajo de otra en lugar de en cuadrícula (Phoenix, hace falta reiniciar)
@@ -1191,6 +1192,7 @@ phoenix-sidebar-experiments = Experimentos
 phoenix-sidebar-sessions = Sesiones
 phoenix-sidebar-implicit = Implicit Friends
 phoenix-sidebar-quests = QuestMaster
+phoenix-sidebar-font-loader = FontLoader
 
 # Phoenix: what plugins add to a profile (task 2.3.14)
 phoenix-profile-connections = Conexiones
