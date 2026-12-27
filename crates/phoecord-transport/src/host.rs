@@ -474,6 +474,14 @@ impl Shared {
         &self,
         edit: impl FnOnce(&mut Config) -> Result<(), String>,
     ) -> Result<Config, String> {
+        self.persist_inner(edit, |_| {})
+    }
+
+    fn persist_inner(
+        &self,
+        edit: impl FnOnce(&mut Config) -> Result<(), String>,
+        after_save: impl FnOnce(&Config),
+    ) -> Result<Config, String> {
         if self.read_only {
             return Err("this host is read-only".into());
         }
@@ -489,6 +497,7 @@ impl Shared {
         };
         edit(&mut cfg)?;
         cfg.save(path).map_err(|e| format!("{e:#}"))?;
+        after_save(&cfg);
         Ok(cfg)
     }
 
@@ -981,13 +990,18 @@ impl Host for ProxyHost<'_> {
         let value = crate::config::toml_of(&value)
             .ok_or_else(|| format!("{key}: not a value a setting can hold"))?;
         let plugin = self.plugin.clone();
-        let updated = self.shared.persist(|cfg| {
-            cfg.set_plugin_setting(&plugin, key, value)
-                .map_err(|e| format!("{e:#}"))
-        })?;
-        if let Some(live) = &self.shared.live_config {
-            *live.write().unwrap() = Arc::new(updated);
-        }
+        self.shared.persist_inner(
+            |cfg| {
+                cfg.set_plugin_setting(&plugin, key, value)
+                    .map_err(|e| format!("{e:#}"))
+            },
+            |updated| {
+                // Update live_config under config_lock so concurrent saves cannot leave an older snapshot.
+                if let Some(live) = &self.shared.live_config {
+                    *live.write().unwrap() = Arc::new(updated.clone());
+                }
+            },
+        )?;
         Ok(())
     }
 
@@ -1265,6 +1279,87 @@ mod tests {
             std::fs::read_to_string(&shared.config_path).unwrap(),
             before
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_setting_updates_live_config_under_config_lock() {
+        use std::sync::mpsc;
+
+        let dir = temp("live-config-lock");
+        let mut shared = Shared::new(dir.join("plugins"));
+        shared.config_path = dir.join("config.toml");
+        let engine = Arc::new(crate::Engine::new(
+            phoecord_plugin_runtime::Chain::new(Vec::new()),
+            shared,
+            Config::default(),
+        ));
+
+        let guard = engine.shared.config_lock.lock().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let eng_wait = engine.clone();
+        let t_wait = std::thread::spawn(move || {
+            let cfg = eng_wait.cfg();
+            let mut h = ProxyHost::new(&eng_wait.shared, &cfg);
+            h.begin_plugin("font_loader");
+            started_tx.send(()).unwrap();
+            h.set_setting("selectedFont", Val::Str("Inter".into()))
+                .unwrap();
+            done_tx.send(()).unwrap();
+        });
+        started_rx.recv().unwrap();
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "set_setting must hold config_lock through live_config update"
+        );
+        assert!(
+            engine
+                .cfg()
+                .plugins
+                .get("font_loader")
+                .and_then(|t| t.get("selectedFont"))
+                .is_none()
+        );
+        drop(guard);
+        done_rx.recv().unwrap();
+        t_wait.join().unwrap();
+
+        let eng_a = engine.clone();
+        let eng_b = engine.clone();
+        let t_a = std::thread::spawn(move || {
+            let cfg = eng_a.cfg();
+            let mut h = ProxyHost::new(&eng_a.shared, &cfg);
+            h.begin_plugin("font_loader");
+            h.set_setting("selectedFont", Val::Str("Roboto".into()))
+                .unwrap();
+        });
+        let t_b = std::thread::spawn(move || {
+            let cfg = eng_b.cfg();
+            let mut h = ProxyHost::new(&eng_b.shared, &cfg);
+            h.begin_plugin("font_loader");
+            h.set_setting("monoFont", Val::Str("Fira Code".into()))
+                .unwrap();
+        });
+        t_a.join().unwrap();
+        t_b.join().unwrap();
+
+        let saved = Config::load(&engine.shared.config_path).unwrap();
+        let live = engine.cfg();
+        for (key, expected) in [("selectedFont", "Roboto"), ("monoFont", "Fira Code")] {
+            assert_eq!(
+                saved.plugins["font_loader"]
+                    .get(key)
+                    .and_then(|v| v.as_str()),
+                Some(expected)
+            );
+            assert_eq!(
+                live.plugins["font_loader"]
+                    .get(key)
+                    .and_then(|v| v.as_str()),
+                Some(expected)
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

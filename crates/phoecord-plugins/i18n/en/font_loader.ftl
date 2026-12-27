@@ -42,4 +42,5 @@ font_loader-err-apply = Could not apply { $family }: { $error }
 font_loader-err-reset = Could not reset fonts: { $error }
 font_loader-err-toggle = Could not update code-block font: { $error }
 font_loader-err-save-setting = Font applied, but saving settings failed: { $error }
-font_loader-missing-cached = Cached font missing for { $families }. Open FontLoader settings and click Apply.
+font_loader-err-missing-cached = Cached font missing for { $families }. Reapply it first or use Reset All.
+font_loader-missing-cached = Cached font missing for { $families }. Open FontLoader settings and click Apply Exact.

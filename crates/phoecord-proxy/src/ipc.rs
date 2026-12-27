@@ -1337,6 +1337,8 @@ pub fn shared_fonts() -> Arc<FontState> {
 pub struct ProxyFontSink {
     cache: phoecord_transport::fonts::FontCache,
     state: Arc<FontState>,
+    // Serializes apply's commit+publish against clear so disable cannot be resurrected.
+    op: Mutex<()>,
 }
 
 impl ProxyFontSink {
@@ -1344,7 +1346,11 @@ impl ProxyFontSink {
         cache: phoecord_transport::fonts::FontCache,
         state: Arc<FontState>,
     ) -> ProxyFontSink {
-        ProxyFontSink { cache, state }
+        ProxyFontSink {
+            cache,
+            state,
+            op: Mutex::new(()),
+        }
     }
 }
 
@@ -1399,6 +1405,7 @@ impl phoecord_transport::fonts::FontSink for ProxyFontSink {
         if plugin != phoecord_transport::fonts::FONT_PLUGIN_ID {
             return Err(format!("plugin {plugin:?} cannot apply fonts"));
         }
+        let _op = self.op.lock().unwrap_or_else(PoisonError::into_inner);
         let main = stage_font(&self.cache, update.main.as_ref())?;
         let mono = stage_font(&self.cache, update.mono.as_ref())?;
         let main = commit_font(&self.cache, main)?;
@@ -1409,6 +1416,7 @@ impl phoecord_transport::fonts::FontSink for ProxyFontSink {
 
     fn clear(&self, plugin: &str) {
         if plugin == phoecord_transport::fonts::FONT_PLUGIN_ID {
+            let _op = self.op.lock().unwrap_or_else(PoisonError::into_inner);
             self.state.clear_if_set();
         }
     }
@@ -2635,6 +2643,94 @@ mod tests {
             .is_err()
         );
         assert_eq!(state.snapshot(), (2, None, None));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap().parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn proxy_font_sink_serializes_apply_and_clear() {
+        use phoecord_core::{FontFile, FontPack, FontUpdate};
+        use phoecord_transport::fonts::{
+            CachedPack, FONT_PLUGIN_ID, FontCache, FontSink, cache_root,
+        };
+        use std::sync::mpsc;
+
+        let root = cache_root(temp("fonts-serialize").parent().unwrap());
+        let state = Arc::new(FontState::default());
+        let sink = Arc::new(ProxyFontSink::new(
+            FontCache::new(root.clone()),
+            state.clone(),
+        ));
+
+        // Hold `op` to simulate an in-flight apply publishing after a concurrent clear arrives.
+        let op_guard = sink.op.lock().unwrap();
+        let (clear_started_tx, clear_started_rx) = mpsc::channel();
+        let (clear_done_tx, clear_done_rx) = mpsc::channel();
+        let sink_clear = sink.clone();
+        let clear_thread = std::thread::spawn(move || {
+            clear_started_tx.send(()).unwrap();
+            sink_clear.clear(FONT_PLUGIN_ID);
+            clear_done_tx.send(()).unwrap();
+        });
+        clear_started_rx.recv().unwrap();
+        assert!(
+            clear_done_rx
+                .recv_timeout(Duration::from_millis(50))
+                .is_err(),
+            "clear must wait while apply holds op"
+        );
+        state.set(
+            Some(CachedPack {
+                family: "Inter".into(),
+                slug: "inter-reg-v1".into(),
+                files: vec!["Inter-400.ttf".into()],
+            }),
+            None,
+        );
+        drop(op_guard);
+        clear_done_rx.recv().unwrap();
+        clear_thread.join().unwrap();
+        assert_eq!(state.snapshot().1, None);
+        assert_eq!(state.snapshot().2, None);
+
+        // Hold `op` again to verify apply waits behind an in-flight clear.
+        let op_guard = sink.op.lock().unwrap();
+        let (apply_started_tx, apply_started_rx) = mpsc::channel();
+        let (apply_done_tx, apply_done_rx) = mpsc::channel();
+        let sink_apply = sink.clone();
+        let sfnt = sfnt_with_family("Inter");
+        let apply_thread = std::thread::spawn(move || {
+            apply_started_tx.send(()).unwrap();
+            let res = sink_apply.apply(
+                FONT_PLUGIN_ID,
+                FontUpdate {
+                    main: Some(FontPack {
+                        family: "Inter".into(),
+                        slug: "inter-reg-v1".into(),
+                        files: vec![FontFile {
+                            name: "Inter-400.ttf".into(),
+                            bytes: sfnt,
+                        }],
+                    }),
+                    mono: None,
+                },
+            );
+            apply_done_tx.send(res).unwrap();
+        });
+        apply_started_rx.recv().unwrap();
+        assert!(
+            apply_done_rx
+                .recv_timeout(Duration::from_millis(50))
+                .is_err(),
+            "apply must wait while clear holds op"
+        );
+        drop(op_guard);
+        apply_done_rx.recv().unwrap().unwrap();
+        apply_thread.join().unwrap();
+        assert_eq!(
+            state.snapshot().1.as_ref().map(|p| p.slug.as_str()),
+            Some("inter-reg-v1")
+        );
+
         let _ = std::fs::remove_dir_all(root.parent().unwrap().parent().unwrap().parent().unwrap());
     }
 

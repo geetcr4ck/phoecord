@@ -45,6 +45,8 @@ static THEME: RwLock<(&'static str, &'static str)> = RwLock::new(("", ""));
 static THEME_TARGET: Mutex<(&'static str, &'static str)> = Mutex::new(("", ""));
 /// The families requested by the font loader plugin, overriding [`THEME_TARGET`] per slot.
 static OVERRIDE_TARGET: Mutex<(&'static str, &'static str)> = Mutex::new(("", ""));
+/// Serializes [`LoaderFontSink::apply`] against [`LoaderFontSink::clear`] so disable cannot be resurrected.
+static SINK_LOCK: Mutex<()> = Mutex::new(());
 type LoadedFont = (PathBuf, u64, Option<SystemTime>, Vec<String>);
 
 /// Font files read this run, tracked with size and mtime so overwritten paths reload.
@@ -250,6 +252,7 @@ impl FontSink for LoaderFontSink {
         if ADD.load(Ordering::Acquire) == 0 {
             return Err("add_fonts was not located".to_owned());
         }
+        let _op = SINK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let cache = FontCache::new(cache_root(&Paths::resolve().data));
         let resolve_slot = |pack: Option<phoecord_core::FontPack>| {
             let Some(pack) = pack else {
@@ -279,6 +282,7 @@ impl FontSink for LoaderFontSink {
         if plugin != FONT_PLUGIN_ID {
             return;
         }
+        let _op = SINK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let log = Logger::from_env();
         if clear_override(&log) {
             super::sync_fonts(&log);
@@ -939,6 +943,45 @@ pub(crate) mod tests {
         LoaderFontSink.clear(FONT_PLUGIN_ID);
         assert_eq!(super::super::generation(), before);
         assert!(!waiting());
+        reset_state();
+    }
+
+    #[test]
+    fn loader_font_sink_clear_waits_for_sink_lock_and_does_not_resurrect() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let _guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        reset_state();
+
+        let op_guard = SINK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let clear_thread = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            LoaderFontSink.clear(FONT_PLUGIN_ID);
+            done_tx.send(()).unwrap();
+        });
+        started_rx.recv().unwrap();
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "clear must wait while apply holds SINK_LOCK"
+        );
+
+        *OVERRIDE_TARGET
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = ("Inter", "");
+        drop(op_guard);
+        done_rx.recv().unwrap();
+        clear_thread.join().unwrap();
+
+        assert_eq!(
+            *OVERRIDE_TARGET
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            ("", "")
+        );
+        assert_eq!(effective_target(), ("", ""));
         reset_state();
     }
 

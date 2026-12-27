@@ -316,6 +316,16 @@ impl FontLoader {
         }
     }
 
+    fn missing_cache_alert(&self, host: &dyn Host, missing: &[String]) {
+        let families = missing.join(", ");
+        let mut st = self.lock_ui();
+        st.status = None;
+        st.alert = Some(host.t(
+            "font_loader-err-missing-cached",
+            &[("families", &clip_text(&families, MAX_STATUS_TEXT))],
+        ));
+    }
+
     fn apply_family(&self, host: &mut dyn Host, family: &str, target: Target) {
         let family = family.trim().to_string();
         if family.is_empty() {
@@ -324,7 +334,27 @@ impl FontLoader {
             st.status = None;
             return;
         }
+        let (selected, mono, apply_code) = {
+            let st = self.lock_ui();
+            let (selected, mono) = match target {
+                Target::Ui => (family.clone(), st.mono.clone()),
+                Target::Code => (st.selected.clone(), family.clone()),
+            };
+            (selected, mono, st.apply_code)
+        };
+        let (main_name, mono_name) = effective_roles(&selected, &mono, apply_code);
         let slug = slug_for(&family);
+        // Check kept slots before fetching so missing cache fails without a wasted download.
+        let missing = missing_roles(
+            host,
+            main_name.as_deref(),
+            mono_name.as_deref(),
+            Some(&slug),
+        );
+        if !missing.is_empty() {
+            self.missing_cache_alert(host, &missing);
+            return;
+        }
         let pack = if host.font_cache_has(&slug) {
             cached_pack(slug)
         } else {
@@ -345,32 +375,17 @@ impl FontLoader {
             }
         };
 
-        let (selected, mono, apply_code) = {
-            let st = self.lock_ui();
-            let (selected, mono) = match target {
-                Target::Ui => (family.clone(), st.mono.clone()),
-                Target::Code => (st.selected.clone(), family.clone()),
-            };
-            (selected, mono, st.apply_code)
-        };
-        let (main_name, mono_name) = effective_roles(&selected, &mono, apply_code);
-        let pick_role = |name: Option<&str>| match name {
-            None => None,
-            Some(name) => {
-                let role_slug = slug_for(name);
-                if role_slug == pack.slug {
-                    // Clone files into both slots so staging never checks mono before main commits.
-                    Some(pack.clone())
-                } else if host.font_cache_has(&role_slug) {
-                    Some(cached_pack(role_slug))
-                } else {
-                    None
-                }
+        let update = match resolve_roles(
+            host,
+            main_name.as_deref(),
+            mono_name.as_deref(),
+            Some(&pack),
+        ) {
+            Ok(update) => update,
+            Err(missing) => {
+                self.missing_cache_alert(host, &missing);
+                return;
             }
-        };
-        let update = FontUpdate {
-            main: pick_role(main_name.as_deref()),
-            mono: pick_role(mono_name.as_deref()),
         };
 
         if let Err(err) = host.apply_fonts(update) {
@@ -422,9 +437,12 @@ impl FontLoader {
         let before = effective_roles(&selected, &mono, prev_apply);
         let after = effective_roles(&selected, &mono, next_apply);
         if before != after {
-            let update = FontUpdate {
-                main: cached_or_none(host, after.0.as_deref()),
-                mono: cached_or_none(host, after.1.as_deref()),
+            let update = match resolve_roles(host, after.0.as_deref(), after.1.as_deref(), None) {
+                Ok(update) => update,
+                Err(missing) => {
+                    self.missing_cache_alert(host, &missing);
+                    return;
+                }
             };
             if let Err(err) = host.apply_fonts(update) {
                 let mut st = self.lock_ui();
@@ -489,9 +507,13 @@ impl FontLoader {
             ),
         };
         let (main_name, mono_name) = effective_roles(&next_selected, &next_mono, next_apply);
-        let update = FontUpdate {
-            main: cached_or_none(host, main_name.as_deref()),
-            mono: cached_or_none(host, mono_name.as_deref()),
+        // Refuse instead of clearing a configured slot whose cache is missing; Reset All clears both.
+        let update = match resolve_roles(host, main_name.as_deref(), mono_name.as_deref(), None) {
+            Ok(update) => update,
+            Err(missing) => {
+                self.missing_cache_alert(host, &missing);
+                return;
+            }
         };
         if let Err(err) = host.apply_fonts(update) {
             let mut st = self.lock_ui();
@@ -650,22 +672,7 @@ impl FontLoader {
             return;
         }
 
-        let main_role = main.map(|family| {
-            let slug = slug_for(&family);
-            (family, slug)
-        });
-        let mono_role = mono_role.map(|family| {
-            let slug = slug_for(&family);
-            (family, slug)
-        });
-
-        let mut seen = HashSet::new();
-        let mut missing = Vec::new();
-        for (family, slug) in main_role.iter().chain(mono_role.iter()) {
-            if seen.insert(slug.as_str()) && !host.font_cache_has(slug) {
-                missing.push(family.as_str());
-            }
-        }
+        let missing = missing_roles(host, main.as_deref(), mono_role.as_deref(), None);
         if !missing.is_empty() {
             *self.lock_ready() = Some(tuple);
             let families = missing.join(", ");
@@ -675,8 +682,8 @@ impl FontLoader {
         }
 
         let update = FontUpdate {
-            main: main_role.map(|(_, slug)| cached_pack(slug)),
-            mono: mono_role.map(|(_, slug)| cached_pack(slug)),
+            main: main.map(|family| cached_pack(slug_for(&family))),
+            mono: mono_role.map(|family| cached_pack(slug_for(&family))),
         };
         match host.apply_fonts(update) {
             Ok(()) => *self.lock_ready() = Some(tuple),
@@ -729,9 +736,51 @@ fn cached_pack(slug: String) -> FontPack {
     }
 }
 
-fn cached_or_none(host: &dyn Host, family: Option<&str>) -> Option<FontPack> {
-    let slug = slug_for(family?);
-    host.font_cache_has(&slug).then(|| cached_pack(slug))
+fn missing_roles(
+    host: &dyn Host,
+    main: Option<&str>,
+    mono: Option<&str>,
+    fresh_slug: Option<&str>,
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut missing = Vec::new();
+    for name in main.into_iter().chain(mono) {
+        let slug = slug_for(name);
+        if seen.insert(slug.clone())
+            && fresh_slug != Some(slug.as_str())
+            && !host.font_cache_has(&slug)
+        {
+            missing.push(name.to_string());
+        }
+    }
+    missing
+}
+
+fn resolve_roles(
+    host: &dyn Host,
+    main: Option<&str>,
+    mono: Option<&str>,
+    fresh: Option<&FontPack>,
+) -> Result<FontUpdate, Vec<String>> {
+    let missing = missing_roles(host, main, mono, fresh.map(|p| p.slug.as_str()));
+    if !missing.is_empty() {
+        return Err(missing);
+    }
+    let pick = |name: Option<&str>| {
+        let slug = slug_for(name?);
+        if let Some(pack) = fresh
+            && pack.slug == slug
+        {
+            // Clone files into both slots so staging never checks mono before main commits.
+            Some(pack.clone())
+        } else {
+            Some(cached_pack(slug))
+        }
+    };
+    Ok(FontUpdate {
+        main: pick(main),
+        mono: pick(mono),
+    })
 }
 
 fn clip_text(text: &str, max_chars: usize) -> String {
@@ -2092,6 +2141,218 @@ mod tests {
             item,
             ModalItem::Muted(text) if text.contains("Inter")
         )));
+    }
+
+    #[test]
+    fn apply_family_refuses_when_other_configured_slot_is_uncached() {
+        let plugin = FontLoader::new();
+        let mut host = FakeHost::default()
+            .with_modals()
+            .with_setting("selectedFont", Val::Str("Inter".into()))
+            .with_setting("monoFont", Val::Str("JetBrains Mono".into()));
+
+        fire_ui(
+            &plugin,
+            &mut host,
+            UiEvent::SettingsPageAction { entry: PAGE_ENTRY },
+        );
+        let modal_id = last_modal(&host).id.clone();
+
+        // Applying UI font fails before downloading when configured code font is uncached.
+        fire_ui(
+            &plugin,
+            &mut host,
+            UiEvent::ModalField {
+                modal: &modal_id,
+                field: "query",
+                value: "Roboto",
+            },
+        );
+        fire_ui(
+            &plugin,
+            &mut host,
+            UiEvent::ModalAction {
+                modal: &modal_id,
+                action: "apply_exact",
+            },
+        );
+        assert!(host.fetch_calls.is_empty());
+        assert!(host.applied.is_empty());
+        assert!(host.written.is_empty());
+        assert!(last_modal(&host).body.iter().any(|item| matches!(
+            item,
+            ModalItem::Alert(text) if text.contains("JetBrains Mono")
+        )));
+
+        // Applying code font fails before downloading when configured UI font is uncached.
+        fire_ui(
+            &plugin,
+            &mut host,
+            UiEvent::ModalAction {
+                modal: &modal_id,
+                action: "target:1",
+            },
+        );
+        fire_ui(
+            &plugin,
+            &mut host,
+            UiEvent::ModalField {
+                modal: &modal_id,
+                field: "query",
+                value: "Fira Code",
+            },
+        );
+        fire_ui(
+            &plugin,
+            &mut host,
+            UiEvent::ModalAction {
+                modal: &modal_id,
+                action: "apply_exact",
+            },
+        );
+        assert!(host.fetch_calls.is_empty());
+        assert!(host.applied.is_empty());
+        assert!(host.written.is_empty());
+        assert!(last_modal(&host).body.iter().any(|item| matches!(
+            item,
+            ModalItem::Alert(text) if text.contains("Inter")
+        )));
+    }
+
+    #[test]
+    fn toggle_code_refuses_when_selected_font_is_uncached() {
+        let plugin = FontLoader::new();
+        for initial in [false, true] {
+            let mut host = FakeHost::default()
+                .with_modals()
+                .with_setting("selectedFont", Val::Str("Inter".into()))
+                .with_setting("applyOnCodeBlocks", Val::Bool(initial));
+
+            fire_ui(
+                &plugin,
+                &mut host,
+                UiEvent::SettingsPageAction { entry: PAGE_ENTRY },
+            );
+            let modal_id = last_modal(&host).id.clone();
+
+            fire_ui(
+                &plugin,
+                &mut host,
+                UiEvent::ModalAction {
+                    modal: &modal_id,
+                    action: "toggle_code",
+                },
+            );
+            assert!(host.applied.is_empty());
+            assert!(host.written.is_empty());
+            let expected_state = if initial { "On" } else { "Off" };
+            let modal = last_modal(&host);
+            assert!(modal.body.iter().any(|item| matches!(
+                item,
+                ModalItem::Alert(text) if text.contains("Inter")
+            )));
+            assert!(modal.body.iter().any(|item| matches!(
+                item,
+                ModalItem::Muted(text) if text.contains(expected_state)
+            )));
+        }
+
+        // Toggling with no configured fonts still saves the preference without applying.
+        let mut empty_host = FakeHost::default().with_modals();
+        fire_ui(
+            &plugin,
+            &mut empty_host,
+            UiEvent::SettingsPageAction { entry: PAGE_ENTRY },
+        );
+        let modal_id = last_modal(&empty_host).id.clone();
+        fire_ui(
+            &plugin,
+            &mut empty_host,
+            UiEvent::ModalAction {
+                modal: &modal_id,
+                action: "toggle_code",
+            },
+        );
+        assert!(empty_host.applied.is_empty());
+        assert_eq!(
+            empty_host.written,
+            vec![("applyOnCodeBlocks".into(), Val::Bool(true))]
+        );
+    }
+
+    #[test]
+    fn reset_refuses_when_kept_slot_is_uncached_and_reset_all_always_succeeds() {
+        let plugin = FontLoader::new();
+        let mut host = FakeHost::default()
+            .with_modals()
+            .with_setting("selectedFont", Val::Str("Inter".into()))
+            .with_setting("monoFont", Val::Str("JetBrains Mono".into()))
+            .with_setting("applyOnCodeBlocks", Val::Bool(true));
+
+        fire_ui(
+            &plugin,
+            &mut host,
+            UiEvent::SettingsPageAction { entry: PAGE_ENTRY },
+        );
+        let modal_id = last_modal(&host).id.clone();
+
+        fire_ui(
+            &plugin,
+            &mut host,
+            UiEvent::ModalAction {
+                modal: &modal_id,
+                action: "reset_ui",
+            },
+        );
+        assert!(host.applied.is_empty());
+        assert!(host.written.is_empty());
+        assert!(last_modal(&host).body.iter().any(|item| matches!(
+            item,
+            ModalItem::Alert(text) if text.contains("JetBrains Mono")
+        )));
+
+        fire_ui(
+            &plugin,
+            &mut host,
+            UiEvent::ModalAction {
+                modal: &modal_id,
+                action: "reset_code",
+            },
+        );
+        assert!(host.applied.is_empty());
+        assert!(host.written.is_empty());
+        assert!(last_modal(&host).body.iter().any(|item| matches!(
+            item,
+            ModalItem::Alert(text) if text.contains("Inter")
+        )));
+
+        fire_ui(
+            &plugin,
+            &mut host,
+            UiEvent::ModalAction {
+                modal: &modal_id,
+                action: "reset_all",
+            },
+        );
+        assert_eq!(
+            host.applied,
+            vec![FontUpdate {
+                main: None,
+                mono: None
+            }]
+        );
+        assert!(
+            host.written
+                .contains(&("selectedFont".into(), Val::Str(String::new())))
+        );
+        assert!(
+            host.written
+                .contains(&("monoFont".into(), Val::Str(String::new())))
+        );
+        assert!(
+            host.written
+                .contains(&("applyOnCodeBlocks".into(), Val::Bool(false)))
+        );
     }
 
     #[test]

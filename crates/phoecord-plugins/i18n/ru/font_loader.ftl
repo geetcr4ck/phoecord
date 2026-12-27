@@ -42,4 +42,5 @@ font_loader-err-apply = Не удалось применить { $family }: { $e
 font_loader-err-reset = Не удалось сбросить шрифты: { $error }
 font_loader-err-toggle = Не удалось обновить шрифт блоков кода: { $error }
 font_loader-err-save-setting = Шрифт применён, но не удалось сохранить настройки: { $error }
-font_loader-missing-cached = Не найден кэш шрифтов: { $families }. Откройте настройки FontLoader и нажмите «Применить».
+font_loader-err-missing-cached = Не найден кэш шрифтов: { $families }. Сначала примените его снова или нажмите «Сбросить всё».
+font_loader-missing-cached = Не найден кэш шрифтов: { $families }. Откройте настройки FontLoader и нажмите «Применить точное».
