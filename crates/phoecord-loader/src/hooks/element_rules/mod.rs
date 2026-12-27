@@ -339,6 +339,11 @@ pub(crate) fn sync_fonts(log: &Logger) {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
+
 /// The theme's element rules, as the last theme load had them.
 pub fn theme_rules() -> Option<Arc<Elements>> {
     LAST.lock().unwrap_or_else(PoisonError::into_inner).clone()
