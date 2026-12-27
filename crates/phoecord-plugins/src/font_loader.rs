@@ -286,8 +286,10 @@ impl FontLoader {
     }
 
     fn handle_search(&self, host: &mut dyn Host) {
-        let typed = self.lock_ui().typed.take();
-        let Some(query) = typed else {
+        // Keep `typed` in the window state: the field still shows the query, and
+        // Apply Exact after Search applies it instead of finding the field empty.
+        let query = self.lock_ui().typed.clone();
+        let Some(query) = query else {
             let mut st = self.lock_ui();
             st.alert = Some(host.t("font_loader-err-empty-query", &[]));
             st.status = None;
@@ -598,8 +600,8 @@ impl FontLoader {
             ACTION_SEARCH => self.handle_search(host),
             ACTION_APPLY_EXACT => {
                 let (typed, target) = {
-                    let mut st = self.lock_ui();
-                    (st.typed.take(), st.target)
+                    let st = self.lock_ui();
+                    (st.typed.clone(), st.target)
                 };
                 match typed {
                     Some(query) => self.apply_family(host, &query, target),
@@ -1156,19 +1158,67 @@ pub(crate) fn search_fonts(host: &mut dyn Host, query: &str) -> Result<Vec<FontR
     Ok(parse_search_response(&val))
 }
 
+/// Every CSS2 spelling Google Fonts answers for `family`, in order: the five static
+/// weights, the plain form (families with a single weight), the variable axis
+/// (`wght@100..900`, families that only ship as a variable font), then the
+/// title-cased form of the first two (the API is case-sensitive, so a lowercase
+/// typed name 400s on every form). A 400 is a spelling the API rejects, never a
+/// network error, so the next candidate is tried rather than giving up.
+fn css2_candidates(family: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |url: String| {
+        if !out.contains(&url) {
+            out.push(url);
+        }
+    };
+    for name in [family, &title_case_family(family)] {
+        let encoded = crate::music_rich_presence::encode_component(name);
+        push(format!("{CSS2_BASE}{encoded}:wght@{WEIGHTS}&display=swap"));
+        push(format!("{CSS2_BASE}{encoded}&display=swap"));
+    }
+    let encoded = crate::music_rich_presence::encode_component(family);
+    push(format!("{CSS2_BASE}{encoded}:wght@100..900&display=swap"));
+    out
+}
+
+/// Capitalizes each word of `family` (`roboto mono` → `Roboto Mono`), leaving
+/// words that already carry an uppercase letter untouched (`Inter Variable`).
+fn title_case_family(family: &str) -> String {
+    family
+        .split_whitespace()
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) if !first.is_uppercase() => {
+                    first.to_uppercase().collect::<String>() + chars.as_str()
+                }
+                other => other.into_iter().chain(chars).collect(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub(crate) fn download_family(host: &mut dyn Host, family: &str) -> Result<FontPack, String> {
     let family = family.trim();
     if family.is_empty() {
         return Err("Font family name is empty".into());
     }
-    let encoded = crate::music_rich_presence::encode_component(family);
     let headers = [("user-agent", CSS2_USER_AGENT)];
-    let primary = format!("{CSS2_BASE}{encoded}:wght@{WEIGHTS}&display=swap");
-    let mut resp = host.fetch_with("GET", &primary, &headers, None)?;
-    if resp.status == 400 {
-        let fallback = format!("{CSS2_BASE}{encoded}&display=swap");
-        resp = host.fetch_with("GET", &fallback, &headers, None)?;
+    let mut resp = None;
+    for url in css2_candidates(family) {
+        let next = host.fetch_with("GET", &url, &headers, None)?;
+        if next.status == 400 {
+            continue;
+        }
+        resp = Some(next);
+        break;
     }
+    let Some(resp) = resp else {
+        return Err(format!(
+            "Google Fonts CSS2 returned HTTP 400 for {family:?}: no CSS2 spelling of that family name is accepted (check the name, case included)"
+        ));
+    };
     if !(200..300).contains(&resp.status) {
         return Err(format!("Google Fonts CSS2 returned HTTP {}", resp.status));
     }
@@ -1637,6 +1687,84 @@ mod tests {
     }
 
     #[test]
+    fn download_family_requests_variable_axis_for_variable_only_families() {
+        // "Roboto Flex" ships only as a variable font: the five static weights
+        // and the plain form both 400, only the `wght@100..900` axis form works.
+        let primary = "https://fonts.googleapis.com/css2?family=Roboto%20Flex:wght@300;400;500;600;700&display=swap";
+        let plain = "https://fonts.googleapis.com/css2?family=Roboto%20Flex&display=swap";
+        let variable =
+            "https://fonts.googleapis.com/css2?family=Roboto%20Flex:wght@100..900&display=swap";
+        let css = r#"@font-face { src: url(https://fonts.gstatic.com/s/robotoflex/v1/roboto-flex.ttf); }"#;
+        let mut host = FakeHost::default()
+            .with_fetch_text("GET", primary, 400, "")
+            .with_fetch_text("GET", plain, 400, "")
+            .with_fetch_text("GET", variable, 200, css)
+            .with_fetch_bytes(
+                "GET",
+                "https://fonts.gstatic.com/s/robotoflex/v1/roboto-flex.ttf",
+                200,
+                vec![0, 1, 0, 0, 1],
+            );
+
+        let pack = download_family(&mut host, "Roboto Flex").unwrap();
+        assert_eq!(pack.files.len(), 1);
+        assert_eq!(pack.slug, "roboto-flex-reg-v1");
+        assert_eq!(host.fetch_calls[2].1, variable);
+    }
+
+    #[test]
+    fn download_family_accepts_lowercase_family_names() {
+        // Google Fonts CSS2 is case-sensitive: "roboto" 400s, "Roboto" works.
+        let primary =
+            "https://fonts.googleapis.com/css2?family=roboto:wght@300;400;500;600;700&display=swap";
+        let plain = "https://fonts.googleapis.com/css2?family=roboto&display=swap";
+        let css = r#"@font-face { src: url(https://fonts.gstatic.com/s/roboto/v1/regular.ttf); }"#;
+        let mut host = FakeHost::default()
+            .with_fetch_text("GET", primary, 400, "")
+            .with_fetch_text("GET", plain, 400, "")
+            .with_fetch_text(
+                "GET",
+                "https://fonts.googleapis.com/css2?family=Roboto:wght@300;400;500;600;700&display=swap",
+                200,
+                css,
+            )
+            .with_fetch_bytes(
+                "GET",
+                "https://fonts.gstatic.com/s/roboto/v1/regular.ttf",
+                200,
+                vec![0, 1, 0, 0, 1],
+            );
+
+        let pack = download_family(&mut host, "roboto").unwrap();
+        assert_eq!(pack.files.len(), 1);
+        assert_eq!(pack.slug, "roboto-reg-v1");
+    }
+    #[test]
+    fn title_case_family_capitalizes_each_word_without_touching_mixed_case() {
+        assert_eq!(title_case_family("roboto mono"), "Roboto Mono");
+        assert_eq!(title_case_family("INTER"), "INTER");
+        assert_eq!(title_case_family("Inter Variable"), "Inter Variable");
+        assert_eq!(title_case_family("open  sans"), "Open Sans");
+        assert_eq!(title_case_family("pt sans"), "Pt Sans");
+    }
+
+    #[test]
+    fn css2_candidates_are_unique_and_cover_static_plain_variable_and_case() {
+        let candidates = css2_candidates("roboto");
+        assert_eq!(
+            candidates,
+            vec![
+                "https://fonts.googleapis.com/css2?family=roboto:wght@300;400;500;600;700&display=swap".to_string(),
+                "https://fonts.googleapis.com/css2?family=roboto&display=swap".to_string(),
+                "https://fonts.googleapis.com/css2?family=Roboto:wght@300;400;500;600;700&display=swap".to_string(),
+                "https://fonts.googleapis.com/css2?family=Roboto&display=swap".to_string(),
+                "https://fonts.googleapis.com/css2?family=roboto:wght@100..900&display=swap".to_string(),
+            ]
+        );
+        let canonical = css2_candidates("Inter");
+        assert_eq!(canonical.len(), 3);
+    }
+    #[test]
     fn search_fonts_matches_equicord_rpc_and_parses_text_json() {
         let rpc_body = serde_json::json!([
             null,
@@ -1879,6 +2007,74 @@ mod tests {
         );
     }
 
+    #[test]
+    fn apply_exact_still_uses_the_query_after_a_search() {
+        let plugin = FontLoader::new();
+        let rpc_body = serde_json::json!([
+            null,
+            [["roboto", ["Roboto", "Roboto", ["Christian Robertson"], 1]]]
+        ])
+        .to_string();
+        let css = r#"@font-face { src: url(https://fonts.gstatic.com/s/roboto/v1/regular.ttf); }"#;
+        let mut host = FakeHost::default()
+            .with_modals()
+            .with_fetch_text("POST", SEARCH_URL, 200, &rpc_body)
+            .with_fetch_text(
+                "GET",
+                "https://fonts.googleapis.com/css2?family=Roboto:wght@300;400;500;600;700&display=swap",
+                200,
+                css,
+            )
+            .with_fetch_bytes(
+                "GET",
+                "https://fonts.gstatic.com/s/roboto/v1/regular.ttf",
+                200,
+                vec![0, 1, 0, 0, 1],
+            );
+
+        fire_ui(
+            &plugin,
+            &mut host,
+            UiEvent::SettingsPageAction { entry: PAGE_ENTRY },
+        );
+        let modal_id = last_modal(&host).id.clone();
+        fire_ui(
+            &plugin,
+            &mut host,
+            UiEvent::ModalField {
+                modal: &modal_id,
+                field: "query",
+                value: "Roboto",
+            },
+        );
+        fire_ui(
+            &plugin,
+            &mut host,
+            UiEvent::ModalAction {
+                modal: &modal_id,
+                action: "search",
+            },
+        );
+        // The query stays in the field after Search, so Apply Exact applies it.
+        fire_ui(
+            &plugin,
+            &mut host,
+            UiEvent::ModalAction {
+                modal: &modal_id,
+                action: "apply_exact",
+            },
+        );
+
+        assert_eq!(host.applied.len(), 1);
+        assert_eq!(
+            host.applied[0].main.as_ref().map(|p| p.slug.as_str()),
+            Some("roboto-reg-v1")
+        );
+        assert_eq!(
+            host.written,
+            vec![("selectedFont".into(), Val::Str("Roboto".into()))]
+        );
+    }
     #[test]
     fn apply_exact_skips_rpc_search_and_falls_back_on_http_400() {
         let plugin = FontLoader::new();
