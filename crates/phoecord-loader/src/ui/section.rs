@@ -151,6 +151,8 @@ pub enum SectionPage {
     Implicit,
     /// QuestMaster's window as a page.
     Quests,
+    /// FontLoader's window as a page.
+    FontLoader,
 }
 
 /// How a button looks.

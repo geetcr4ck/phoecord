@@ -1191,6 +1191,7 @@ phoenix-sidebar-experiments = Experiments
 phoenix-sidebar-sessions = Sessions
 phoenix-sidebar-implicit = Implicit Friends
 phoenix-sidebar-quests = QuestMaster
+phoenix-sidebar-font-loader = FontLoader
 
 # Phoenix: what plugins add to a profile (task 2.3.14)
 phoenix-profile-connections = Connections
