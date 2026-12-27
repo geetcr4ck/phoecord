@@ -233,9 +233,6 @@ fn analyze(log: &Logger, launched: Option<&Launched>) -> Option<Report> {
         crate::hooks::element_ids::start(log, running.bias, len, v.file_version.clone());
         crate::hooks::element_rules::start(log, running.bias, len);
         crate::hooks::plugin_parts::start(log);
-        if launched.map(|l| l.mode) != Some(Mode::InProcess) {
-            crate::hooks::fonts_feed::start();
-        }
         crate::hooks::icon_pack::start(log, running.bias);
     }
     // AlwaysTrust's checks, each located on its own.

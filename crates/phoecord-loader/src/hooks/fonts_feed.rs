@@ -178,6 +178,13 @@ pub fn read_pushes<R: BufRead>(
 }
 
 #[cfg(native_hooks)]
+fn is_in_process() -> bool {
+    crate::worker::in_process().is_some()
+        || crate::choice::Launched::from_env()
+            .is_some_and(|l| l.mode == crate::choice::Mode::InProcess)
+}
+
+#[cfg(native_hooks)]
 fn subscribe_forever() {
     use std::io::{BufReader, Write};
     let cache_dir =
@@ -189,7 +196,7 @@ fn subscribe_forever() {
         let Ok(name) = crate::pipe::current_pipe_name() else {
             return;
         };
-        if crate::worker::in_process().is_some() {
+        if is_in_process() {
             return;
         }
         if let Ok(mut f) = crate::pipe::connect_waiting(&name)
@@ -227,7 +234,7 @@ fn subscribe_forever() {
 #[cfg(native_hooks)]
 pub fn start() {
     static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    if crate::worker::in_process().is_some() {
+    if is_in_process() {
         return;
     }
     STARTED.get_or_init(|| {

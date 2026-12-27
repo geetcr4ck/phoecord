@@ -188,6 +188,7 @@ pub fn overlay_surface(
     // The element rules' hover boxes, `::before` and `::after` and font files are made with them.
     #[cfg(native_hooks)]
     crate::hooks::element_rules::layout::set_builders(builders);
+    // Start after builders are installed so `hand_over` can allocate font lists.
     #[cfg(native_hooks)]
     crate::hooks::fonts_feed::start();
     let paths = Paths::resolve();
