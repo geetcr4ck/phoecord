@@ -98,7 +98,7 @@ impl FontLoader {
         );
         m.authors = vec!["vmohammad".into(), "geetcr4ck".into()];
         m.vencord = None;
-        m.layers = vec![Layer::Theme, Layer::Ui];
+        m.layers = vec![Layer::Network, Layer::Ui];
         m.fetch = vec![
             "fonts.google.com".into(),
             "fonts.googleapis.com".into(),

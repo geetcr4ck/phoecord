@@ -20,13 +20,13 @@ Visual plugins and panels are in scope, not only network ones: every 🎨 plugin
 | Layer | What it means | Count |
 |:---|:---|---:|
 | 🌐 Network | Done fully in the proxy; works on today's Discord and on Phoenix | 41 |
-| 🌐 + 🎨 | The data part in the proxy, the on-screen part with UI hooks | 48 |
+| 🌐 + 🎨 | The data part in the proxy, the on-screen part with UI hooks | 49 |
 | 🎨 UI | Needs hooks into the client's own code | 106 |
 | 🖌️ Theme | Done by the theme engine (palette, spacing) | 1 |
 | ♻️ Replaced | PhoeCord or Discord does it in another form | 8 |
 | ⛔ N/A | Web-only, DevTools-only, Vencord internals or out of scope | 17 |
 
-Total: 221 rows in the four tables below: 168 under "Vencord plugins" (a few of them are PhoeCord's own, marked "not a Vencord plugin"), 4 Vencord core modules, 10 userplugins and 39 other desktop plugins. They do not count the 13 plugins under "Removed" or the one under "Archived".
+Total: 222 rows in the four tables below: 168 under "Vencord plugins" (a few of them are PhoeCord's own, marked "not a Vencord plugin"), 4 Vencord core modules, 10 userplugins and 40 other desktop plugins. They do not count the 13 plugins under "Removed" or the one under "Archived".
 
 **Since** is the release a plugin came with (`1.0.0` for everything v1.0 had, "—" for what is not built, replaced or not applicable); a plugin that was removed and came back has the release it came back in.
 
@@ -275,6 +275,7 @@ Desktop plugins outside Vencord's official list, agreed for 2.4.23 (ruling 2026-
 | ExportMessages | Save a message, a channel or a DM to a file: HTML, text or JSON (Equicord plugin, not in Vencord) | 🌐 + 🎨 | 1.5.0 | done (not seen live): `export_messages`, off by default: "Export Message" saves one as text; "Export Messages" on a channel or DM, or `/phoecord export`, saves HTML, text or JSON to Downloads, with progress, stop and resume (`openFileAfterExport` on). Attachments are links that expire. Not ported: `exportContacts` |
 | PdfPreview | Open a PDF attachment in a window without downloading it (not a Vencord plugin) | 🎨 UI | 1.5.0 | done (not seen live in Discord): `pdf_preview`, off by default, Windows x64 only: "Preview PDF" opens a PDF attachment (up to 16 MB) in a window with zoom, search and print; nothing is saved to disk, and scripts and links are blocked. Without WebView2 the link opens in the browser |
 | AppIcon | Phoenix's icon in another colour, or your own picture (not a Vencord plugin; a user's request, 2026-12-23) | 🎨 UI | 1.5.5 | done on Windows: `app_icon`, off by default, needs a restart: `color` (ten colours or `customColor`) or your own `picture` for the icon on PhoeCord's shortcuts, taskbar pin and window. Discord's own files, shortcuts and tray icon stay. Not in portable mode |
+| FontLoader | Load Google Fonts into Phoenix's interface and code block font slots (Equicord plugin, not in Vencord) | 🌐 + 🎨 | 1.6.5 | done (`font_loader`, off by default, no restart needed, desktop Phoenix, not seen live yet): search Google Fonts or apply an exact family name from PhoeCord's Fonts settings page; downloads SFNT `.ttf`/`.otf` files into `<data>/plugins/font_loader/fonts/` and works on both proxy (`fonts.sub`/`fonts.push`) and in-process transports. Settings: `selectedFont`, `applyOnCodeBlocks`, `monoFont`. On `READY`, re-applies cached fonts only (no network fetch; missing cache notifies). Requests go to Google Fonts only on search or apply, with no font previews. Follow-up to the 2026-12-13 `FontChanger` removal below; awaiting owner ruling for upstream merge |
 
 ## May go when Discord does it itself
 
