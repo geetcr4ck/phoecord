@@ -1057,20 +1057,20 @@ impl State {
             },
             Press::No | Press::Dismiss => return None,
             Press::Window { plugin, action } => {
-                // Taken: the press hands them over, and the window shown next starts empty.
-                let (own, others) = std::mem::take(&mut self.window_typed)
-                    .into_iter()
-                    .partition(|((p, _), _)| p == plugin);
-                self.window_typed = others;
-                let own: std::collections::BTreeMap<(String, String), String> = own;
+                // Kept: a keep-open press (Search, then Apply Exact) hands the fields
+                // over but the window drawn next still shows what was typed, and the
+                // next press says it again. The next draw does not report the same
+                // text as typed, so taking them here would empty the next press.
+                let fields = self
+                    .window_typed
+                    .iter()
+                    .filter(|((p, _), v)| p == plugin && !v.is_empty())
+                    .map(|((_, f), v)| (f.clone(), v.clone()))
+                    .collect();
                 Effect::Window {
                     plugin: plugin.clone(),
                     action: action.clone(),
-                    fields: own
-                        .into_iter()
-                        .filter(|(_, v)| !v.is_empty())
-                        .map(|((_, f), v)| (f, v))
-                        .collect(),
+                    fields,
                 }
             }
         })

@@ -1140,7 +1140,9 @@ fn what_is_typed_in_a_window_goes_with_one_press_only() {
         _ => vec!["no window effect".to_string()],
     };
     assert_eq!(sent("better_sessions"), ["laptop"]);
-    assert!(sent("better_sessions").is_empty());
+    // A keep-open press hands the fields over but keeps them: the window drawn
+    // next shows what the user typed, and the next press says it again.
+    assert_eq!(sent("better_sessions"), ["laptop"]);
     assert_eq!(sent("other"), ["kept"]);
 }
 

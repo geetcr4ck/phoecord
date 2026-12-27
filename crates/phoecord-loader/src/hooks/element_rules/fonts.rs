@@ -430,7 +430,14 @@ fn is_symlink_or_reparse(path: &Path) -> bool {
 }
 
 fn stage_from_cache(path: &Path, cache_dir: &Path) -> Result<StagedFont, String> {
-    let raw = path.to_string_lossy();
+    // Callers hand over `canonicalize()` results, which on Windows carry the
+    // `\\?\` prefix; that is a local path, not a UNC share. Strip it before
+    // the network check so a cached font is not refused as another computer.
+    let lossy = path.to_string_lossy();
+    let raw: std::borrow::Cow<str> = lossy
+        .strip_prefix(r"\\?\")
+        .map_or_else(|| lossy.clone(), |stripped| stripped.into());
+    let path = Path::new(raw.as_ref());
     if crate::theme::is_network_path(&raw) {
         return Err(format!("{raw} is on another computer"));
     }
@@ -985,6 +992,23 @@ pub(crate) mod tests {
         reset_state();
     }
 
+    #[test]
+    fn stage_from_cache_accepts_a_verbatim_prefixed_local_path() {
+        // `FontCache::contained_file` and `fonts_feed::validate_slot` hand over
+        // `canonicalize()` results, which on Windows carry the `\\?\` prefix.
+        // That is a local path, not a UNC share: staging must not refuse it.
+        let _guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        reset_state();
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().join("roboto-reg-v1");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let real_file = real_dir.join("Roboto-400.ttf");
+        std::fs::write(&real_file, sfnt_with_family("Roboto")).unwrap();
+        let canon = std::fs::canonicalize(&real_file).unwrap();
+        let staged = stage_from_cache(&canon, dir.path()).unwrap();
+        assert_eq!(staged.families, vec!["Roboto".to_string()]);
+        reset_state();
+    }
     #[test]
     fn stage_from_cache_rejects_symlinks_and_junctions() {
         let _guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);

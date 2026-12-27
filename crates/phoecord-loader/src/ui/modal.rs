@@ -167,8 +167,12 @@ impl Modals {
     pub fn open(&mut self, plugin: &str, modal: Modal) -> Result<(), String> {
         modal.check().map_err(|e| e.to_string())?;
         let mut replaced = None;
+        // A redraw under the same id (a keep-open button) keeps what the user typed:
+        // the field still shows it, and the next button has to say it again.
+        let mut kept_typed = HashMap::new();
         if let Some(at) = self.find(plugin, &modal.id) {
             replaced = Some(self.open[at].seq);
+            std::mem::swap(&mut kept_typed, &mut self.open[at].typed);
             self.finish(at, Some(CloseReason::Replaced));
         }
         let mine = self.open.iter().filter(|o| o.plugin == plugin).count();
@@ -199,7 +203,7 @@ impl Modals {
             seq,
             shown: false,
             field_keys,
-            typed: HashMap::new(),
+            typed: kept_typed,
         });
         self.version += 1;
         Ok(())
@@ -667,6 +671,29 @@ mod tests {
         assert_eq!(m.len(), 2);
     }
 
+    #[test]
+    fn a_redrawn_modal_keeps_what_the_user_typed() {
+        // A keep-open button redraws the modal under the same id; the field the user
+        // already typed into has to say its text again on the next button, not vanish.
+        let mut m = Modals::new();
+        m.open("raw", form("a")).unwrap();
+        let seq = m.top().unwrap().seq;
+        m.typed(seq, "note", "Roboto");
+        assert!(m.click(click_key(seq, Slot::Button(1))));
+        assert_eq!(
+            names(&m.take_outgoing()),
+            ["field note=Roboto", "action copy"]
+        );
+        // The redrawn modal has the text, and the next button says it again.
+        m.open("raw", form("a")).unwrap();
+        m.take_outgoing();
+        assert_eq!(m.top().unwrap().body[1].typed, "Roboto");
+        assert!(m.click(click_key(seq, Slot::Button(1))));
+        assert_eq!(
+            names(&m.take_outgoing()),
+            ["field note=Roboto", "action copy"]
+        );
+    }
     #[test]
     fn a_click_or_text_from_before_a_replacement_is_not_for_the_new_content() {
         let mut m = Modals::new();
