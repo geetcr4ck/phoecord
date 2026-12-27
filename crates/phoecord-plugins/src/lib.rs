@@ -68,6 +68,7 @@ pub mod fix_embeds;
 pub mod fix_images_quality;
 pub mod fix_spotify_embeds;
 pub mod follow_user;
+pub mod font_loader;
 pub mod force_owner_crown;
 pub mod formatting_bar;
 pub mod friend_invites;
