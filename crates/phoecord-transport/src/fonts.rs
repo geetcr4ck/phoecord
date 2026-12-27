@@ -220,11 +220,8 @@ impl FontCache {
     pub fn read(&self, slug: &str) -> Result<CachedPack, String> {
         let slug = sanitize_slug(slug)?;
         let dir = self.contained_dir(&slug)?;
-        let manifest_path = std::fs::canonicalize(dir.join("manifest.json"))
-            .map_err(|e| format!("manifest for {slug:?}: {e}"))?;
-        if !manifest_path.starts_with(&dir) || manifest_path == dir || !manifest_path.is_file() {
-            return Err(format!("manifest for {slug:?} escapes cache directory"));
-        }
+        let manifest_path =
+            self.contained_file(&dir, "manifest.json", &format!("manifest for {slug:?}"))?;
         let bytes =
             std::fs::read(&manifest_path).map_err(|e| format!("manifest for {slug:?}: {e}"))?;
         let pack: CachedPack =
@@ -305,25 +302,39 @@ impl FontCache {
         let mut out = Vec::with_capacity(pack.files.len());
         for name in &pack.files {
             let name = sanitize_filename(name)?;
-            let path = std::fs::canonicalize(dir.join(&name))
-                .map_err(|e| format!("cached font file {name:?}: {e}"))?;
-            if !path.starts_with(&dir) || path == dir || !path.is_file() {
-                return Err(format!("cached font file {name:?} escapes cache directory"));
-            }
+            let path = self.contained_file(&dir, &name, &format!("cached font file {name:?}"))?;
             out.push(path);
         }
         Ok(out)
     }
 
     fn contained_dir(&self, slug: &str) -> Result<PathBuf, String> {
+        let candidate = self.root.join(slug);
+        if std::fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.is_symlink()) {
+            return Err(format!(
+                "font cache directory {slug:?} must not be a symlink"
+            ));
+        }
         let canon_root = std::fs::canonicalize(&self.root)
             .map_err(|e| format!("font cache root {:?}: {e}", self.root))?;
-        let canon_dir = std::fs::canonicalize(self.root.join(slug))
+        let canon_dir = std::fs::canonicalize(&candidate)
             .map_err(|e| format!("font cache dir {slug:?}: {e}"))?;
-        if !canon_dir.starts_with(&canon_root) || canon_dir == canon_root || !canon_dir.is_dir() {
+        if canon_dir != canon_root.join(slug) || !canon_dir.is_dir() {
             return Err(format!("font cache dir {slug:?} escapes cache root"));
         }
         Ok(canon_dir)
+    }
+
+    fn contained_file(&self, dir: &Path, name: &str, label: &str) -> Result<PathBuf, String> {
+        let candidate = dir.join(name);
+        if std::fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.is_symlink()) {
+            return Err(format!("{label} must not be a symlink"));
+        }
+        let path = std::fs::canonicalize(&candidate).map_err(|e| format!("{label}: {e}"))?;
+        if path != candidate || !path.is_file() {
+            return Err(format!("{label} escapes cache directory"));
+        }
+        Ok(path)
     }
 }
 
@@ -663,6 +674,134 @@ mod tests {
                 })
                 .is_err()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_refuses_manifest_slug_mismatch_and_symlink_redirects() {
+        let dir = temp_dir("containment");
+        let root = cache_root(&dir);
+        let cache = FontCache::new(root.clone());
+        let pack = FontPack {
+            family: "Inter".into(),
+            slug: "inter-reg-v1".into(),
+            files: vec![FontFile {
+                name: "Inter-400.ttf".into(),
+                bytes: sfnt_with_family("Inter"),
+            }],
+        };
+        cache.write(&pack).unwrap();
+
+        let other = root.join("other-reg-v1");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("Inter-400.ttf"), sfnt_with_family("Inter")).unwrap();
+        std::fs::write(
+            other.join("manifest.json"),
+            r#"{"family":"Inter","slug":"inter-reg-v1","files":["Inter-400.ttf"]}"#,
+        )
+        .unwrap();
+        assert!(!cache.has("other-reg-v1"));
+        assert!(cache.read("other-reg-v1").is_err());
+
+        let target_dir = root.join("inter-reg-v1");
+        let alias_dir = root.join("alias-reg-v1");
+        let mut dir_redirect_created = false;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target_dir, &alias_dir).unwrap();
+            dir_redirect_created = true;
+        }
+        #[cfg(windows)]
+        {
+            match std::os::windows::fs::symlink_dir(&target_dir, &alias_dir) {
+                Ok(()) => dir_redirect_created = true,
+                Err(err) if err.raw_os_error() == Some(1314) => {
+                    // Unprivileged Windows accounts can still create NTFS junctions without SeCreateSymbolicLinkPrivilege.
+                    if std::process::Command::new("cmd")
+                        .args([
+                            "/C",
+                            "mklink",
+                            "/J",
+                            alias_dir.to_str().unwrap(),
+                            target_dir.to_str().unwrap(),
+                        ])
+                        .status()
+                        .is_ok_and(|status| status.success())
+                    {
+                        dir_redirect_created = true;
+                    }
+                }
+                Err(err) => panic!("unexpected symlink_dir error: {err}"),
+            }
+        }
+        if dir_redirect_created {
+            assert!(!cache.has("alias-reg-v1"));
+            assert!(cache.read("alias-reg-v1").is_err());
+            assert!(
+                cache
+                    .paths(&CachedPack {
+                        family: "Inter".into(),
+                        slug: "alias-reg-v1".into(),
+                        files: vec!["Inter-400.ttf".into()],
+                    })
+                    .is_err()
+            );
+            let _ = std::fs::remove_dir(&alias_dir);
+        }
+
+        let target_file = target_dir.join("Inter-400.ttf");
+        let alias_file = other.join("Alias-400.ttf");
+        let mut file_symlink_created = false;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target_file, &alias_file).unwrap();
+            file_symlink_created = true;
+        }
+        #[cfg(windows)]
+        {
+            match std::os::windows::fs::symlink_file(&target_file, &alias_file) {
+                Ok(()) => file_symlink_created = true,
+                Err(err) if err.raw_os_error() == Some(1314) => {}
+                Err(err) => panic!("unexpected symlink_file error: {err}"),
+            }
+        }
+        if file_symlink_created {
+            assert!(
+                cache
+                    .paths(&CachedPack {
+                        family: "Inter".into(),
+                        slug: "other-reg-v1".into(),
+                        files: vec!["Alias-400.ttf".into()],
+                    })
+                    .is_err()
+            );
+            let _ = std::fs::remove_file(&alias_file);
+        }
+
+        let target_manifest = target_dir.join("manifest.json");
+        let alias_manifest = other.join("manifest.json");
+        let mut manifest_symlink_created = false;
+        #[cfg(unix)]
+        {
+            let _ = std::fs::remove_file(&alias_manifest);
+            std::os::unix::fs::symlink(&target_manifest, &alias_manifest).unwrap();
+            manifest_symlink_created = true;
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::fs::remove_file(&alias_manifest);
+            match std::os::windows::fs::symlink_file(&target_manifest, &alias_manifest) {
+                Ok(()) => manifest_symlink_created = true,
+                Err(err) if err.raw_os_error() == Some(1314) => {}
+                Err(err) => panic!("unexpected symlink_file error: {err}"),
+            }
+        }
+        if manifest_symlink_created {
+            assert!(!cache.has("other-reg-v1"));
+            assert!(cache.read("other-reg-v1").is_err());
+            let _ = std::fs::remove_file(&alias_manifest);
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
