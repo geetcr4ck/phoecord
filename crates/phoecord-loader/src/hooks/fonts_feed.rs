@@ -128,11 +128,16 @@ fn validate_slot(
 }
 
 /// Reads `fonts.push` lines from `r` until the connection ends, invoking `apply` only when the
-/// generation changes and both slots pass cache and SFNT validation. Does not clear on disconnect.
+/// generation changes and both slots pass cache and SFNT validation. The generation is marked
+/// seen only after `apply` succeeds, so a failed one is retried by the next push. Does not
+/// clear on disconnect.
 pub fn read_pushes<R: BufRead>(
     r: &mut R,
     cache_dir: &Path,
-    mut apply: impl FnMut(Option<(String, Vec<PathBuf>)>, Option<(String, Vec<PathBuf>)>),
+    mut apply: impl FnMut(
+        Option<(String, Vec<PathBuf>)>,
+        Option<(String, Vec<PathBuf>)>,
+    ) -> Result<(), String>,
 ) -> String {
     let mut seen_generation: Option<u64> = None;
     let mut rejected_generation: Option<u64> = None;
@@ -153,11 +158,21 @@ pub fn read_pushes<R: BufRead>(
                     let validated = validate_slot(main, cache_dir)
                         .and_then(|m| validate_slot(mono, cache_dir).map(|o| (m, o)));
                     match validated {
-                        Ok((main, mono)) => {
-                            seen_generation = Some(generation);
-                            rejected_generation = None;
-                            apply(main, mono);
-                        }
+                        Ok((main, mono)) => match apply(main, mono) {
+                            Ok(()) => {
+                                seen_generation = Some(generation);
+                                rejected_generation = None;
+                            }
+                            Err(why) => {
+                                // Not seen: a later push retries. Log once per generation.
+                                if rejected_generation != Some(generation) {
+                                    crate::log::Logger::from_env().log(&format!(
+                                        "fonts feed: could not apply generation {generation} ({why})"
+                                    ));
+                                    rejected_generation = Some(generation);
+                                }
+                            }
+                        },
                         Err(why) => {
                             // Keep `seen_generation` unchanged so a later fixed push can apply,
                             // but log each refused generation once to avoid keep-alive spam.
@@ -205,16 +220,16 @@ fn subscribe_forever() {
         {
             let why = read_pushes(&mut BufReader::new(f), &cache_dir, |main, mono| {
                 let log = crate::log::Logger::from_env();
-                match super::element_rules::fonts::set_override(
+                if let Some(why) = super::element_rules::unusable() {
+                    return Err(format!("element rules unavailable ({why})"));
+                }
+                super::element_rules::fonts::set_override(
                     main.as_ref().map(|(f, p)| (f.as_str(), p.as_slice())),
                     mono.as_ref().map(|(f, p)| (f.as_str(), p.as_slice())),
                     &log,
-                ) {
-                    Ok(()) => super::element_rules::sync_fonts(&log),
-                    Err(err) => {
-                        log.log(&format!("fonts feed: refused override ({err})"));
-                    }
-                }
+                )?;
+                super::element_rules::sync_fonts(&log);
+                Ok(())
             });
             if !said || began.elapsed() > RECONNECT_MAX {
                 crate::log::Logger::from_env()
@@ -324,6 +339,7 @@ mod tests {
         let mut applied = Vec::new();
         let why = read_pushes(&mut Cursor::new(bytes), dir.path(), |m, o| {
             applied.push((m, o));
+            Ok(())
         });
         assert_eq!(why, "closed");
         assert_eq!(applied.len(), 2);
@@ -374,7 +390,10 @@ mod tests {
         for (idx, bad) in bad_cases.into_iter().enumerate() {
             let mut applied = 0;
             let bytes = push_line(idx as u64 + 1, Some(bad), None);
-            let why = read_pushes(&mut Cursor::new(bytes), dir.path(), |_, _| applied += 1);
+            let why = read_pushes(&mut Cursor::new(bytes), dir.path(), |_, _| {
+                applied += 1;
+                Ok(())
+            });
             assert_eq!(why, "closed");
             assert_eq!(applied, 0, "bad case {idx} should not apply");
         }
@@ -398,6 +417,7 @@ mod tests {
         let mut applied = Vec::new();
         let why = read_pushes(&mut Cursor::new(bytes), dir.path(), |m, o| {
             applied.push((m, o));
+            Ok(())
         });
         assert_eq!(why, "closed");
         assert_eq!(
@@ -429,8 +449,42 @@ mod tests {
         let mut applied = Vec::new();
         let why = read_pushes(&mut Cursor::new(bytes), dir.path(), |m, o| {
             applied.push((m, o));
+            Ok(())
         });
         assert_eq!(why, "closed");
+        assert_eq!(
+            applied,
+            vec![(Some(("Inter".into(), vec![inter_path])), None)]
+        );
+    }
+
+    #[test]
+    fn a_failed_apply_leaves_the_generation_unseen_for_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let inter_path = write_pack_file(dir.path(), "inter-v1", "Inter-400.ttf", "Inter");
+        let inter = WireFontPack {
+            family: "Inter".into(),
+            slug: "inter-v1".into(),
+            files: vec!["Inter-400.ttf".into()],
+        };
+        // First push fails to apply; the same generation pushed again must retry.
+        let mut attempts = 0;
+        let bytes = [
+            push_line(1, Some(inter.clone()), None),
+            push_line(1, Some(inter), None),
+        ]
+        .concat();
+        let mut applied = Vec::new();
+        let why = read_pushes(&mut Cursor::new(bytes), dir.path(), |m, o| {
+            attempts += 1;
+            if attempts == 1 {
+                return Err("element rules unavailable (skipped)".into());
+            }
+            applied.push((m, o));
+            Ok(())
+        });
+        assert_eq!(why, "closed");
+        assert_eq!(attempts, 2);
         assert_eq!(
             applied,
             vec![(Some(("Inter".into(), vec![inter_path])), None)]
@@ -442,7 +496,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let line = ipc::encode_line(&Msg::FontsSub).unwrap();
         let mut applied = 0;
-        let why = read_pushes(&mut Cursor::new(line), dir.path(), |_, _| applied += 1);
+        let why = read_pushes(&mut Cursor::new(line), dir.path(), |_, _| {
+            applied += 1;
+            Ok(())
+        });
         assert_eq!(why, "not a fonts.push");
         assert_eq!(applied, 0);
     }
@@ -495,7 +552,10 @@ mod tests {
                 }),
                 None,
             );
-            let why = read_pushes(&mut Cursor::new(bytes), dir.path(), |_, _| applied += 1);
+            let why = read_pushes(&mut Cursor::new(bytes), dir.path(), |_, _| {
+                applied += 1;
+                Ok(())
+            });
             assert_eq!(why, "closed");
             assert_eq!(applied, 0);
             let _ = std::fs::remove_dir(&alias_dir);
@@ -527,7 +587,10 @@ mod tests {
                 }),
                 None,
             );
-            let why = read_pushes(&mut Cursor::new(bytes), dir.path(), |_, _| applied += 1);
+            let why = read_pushes(&mut Cursor::new(bytes), dir.path(), |_, _| {
+                applied += 1;
+                Ok(())
+            });
             assert_eq!(why, "closed");
             assert_eq!(applied, 0);
             let _ = std::fs::remove_file(&alias_file);
