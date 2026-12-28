@@ -167,11 +167,15 @@ impl Engine {
 
     /// Make `cfg` the live config and switch the chain to the plugins it enables.
     pub fn apply(&self, cfg: Config) {
-        // Published before `set_enabled_from` so a sink checking it never sees the plugin
-        // as on while the chain still runs the old set (or vice versa).
-        self.shared
-            .font_plugin_enabled
-            .store(cfg.is_enabled(fonts::FONT_PLUGIN_ID), Ordering::Release);
+        // Raised only when FontLoader actually flips, before `set_enabled_from`, so a sink
+        // checking it under its lock never sees the plugin as on while the chain still
+        // runs the old set (or vice versa). Re-applying the same config does not bump it.
+        let was_on = self.shared.font_plugin_toggle.load(Ordering::Acquire) % 2 == 1;
+        if was_on != cfg.is_enabled(fonts::FONT_PLUGIN_ID) {
+            self.shared
+                .font_plugin_toggle
+                .fetch_add(1, Ordering::Release);
+        }
         let disabling_translate =
             !cfg.is_enabled(TRANSLATE) && self.chain.enabled_ids().iter().any(|id| id == TRANSLATE);
         let clear_fonts = !self.shared.is_read_only()
@@ -188,7 +192,6 @@ impl Engine {
         if clear_fonts {
             self.shared.fonts.clear(fonts::FONT_PLUGIN_ID);
         }
-        // The flag is already published above, before `set_enabled_from`.
     }
 
     /// Connect Translate's off switch to the client's local dispatch transport.

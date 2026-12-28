@@ -374,6 +374,7 @@ mod tests {
     use crate::host::{ProxyHost, Shared};
     use phoecord_core::{ChainHost, Host, Val};
     use phoecord_plugin_runtime::Chain;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
     struct NameRecord<'a> {
@@ -854,6 +855,102 @@ mod tests {
                 .get("selectedFont")
                 .and_then(|v| v.as_str()),
             Some("Inter")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Records applies and clears; `apply` refuses while the toggle is even,
+    // mirroring the real sinks' under-the-lock check.
+    struct FontRecorder {
+        toggle: Arc<AtomicU64>,
+        op: Mutex<()>,
+        events: Mutex<Vec<String>>,
+    }
+
+    impl FontRecorder {
+        fn new(toggle: Arc<AtomicU64>) -> Arc<Self> {
+            Arc::new(Self {
+                toggle,
+                op: Mutex::new(()),
+                events: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl FontSink for FontRecorder {
+        fn has_cached(&self, _: &str, _: &str) -> bool {
+            true
+        }
+
+        fn apply(&self, _: &str, _: FontUpdate) -> Result<(), String> {
+            let _op = self.op.lock().unwrap();
+            if self.toggle.load(Ordering::Acquire) % 2 == 0 {
+                return Err("font_loader is off".into());
+            }
+            self.events.lock().unwrap().push("apply".to_string());
+            Ok(())
+        }
+
+        fn clear(&self, plugin: &str) {
+            let _op = self.op.lock().unwrap();
+            self.events.lock().unwrap().push(format!("clear:{plugin}"));
+        }
+    }
+
+    #[test]
+    fn engine_apply_on_off_on_applies_the_cached_font_twice() {
+        let dir = temp_dir("apply-off-on");
+        let mut shared = Shared::new(dir.join("plugins"));
+        let toggle = shared.font_plugin_toggle.clone();
+        let recorder = FontRecorder::new(toggle);
+        shared.fonts = recorder.clone();
+
+        let mut on = Config::default();
+        on.set_enabled(FONT_PLUGIN_ID, true).unwrap();
+        on.set_plugin_setting(
+            FONT_PLUGIN_ID,
+            "selectedFont",
+            toml::Value::String("Inter".into()),
+        )
+        .unwrap();
+        let engine = Engine::new(
+            Chain::new(vec![Box::new(
+                phoecord_plugins::font_loader::FontLoader::new(),
+            )]),
+            shared,
+            on.clone(),
+        );
+        let ready = || {
+            Val::from_json(
+                serde_json::from_str(r#"{"op":0,"t":"READY","d":{"user":{"id":"9"},"guilds":[]}}"#)
+                    .unwrap(),
+            )
+        };
+        engine.on_dispatch(ready());
+        assert_eq!(*recorder.events.lock().unwrap(), vec!["apply"]);
+
+        let mut off = Config::default();
+        off.set_enabled(FONT_PLUGIN_ID, false).unwrap();
+        off.set_plugin_setting(
+            FONT_PLUGIN_ID,
+            "selectedFont",
+            toml::Value::String("Inter".into()),
+        )
+        .unwrap();
+        engine.apply(off);
+        assert_eq!(
+            *recorder.events.lock().unwrap(),
+            vec!["apply", "clear:font_loader"]
+        );
+        // A disabled plugin gets no READY: the chain does not run it.
+        engine.on_dispatch(ready());
+        assert_eq!(recorder.events.lock().unwrap().len(), 2);
+
+        engine.apply(on);
+        engine.on_dispatch(ready());
+        assert_eq!(
+            *recorder.events.lock().unwrap(),
+            vec!["apply", "clear:font_loader", "apply"]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -32,7 +32,7 @@ use phoecord_core::FontUpdate;
 use phoecord_transport::config::Paths;
 use phoecord_transport::fonts::{FONT_PLUGIN_ID, FontCache, FontSink, cache_root, families_in};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::SystemTime;
 
@@ -232,7 +232,16 @@ fn clear_override(log: &Logger) -> bool {
 }
 
 /// Loader-side [`FontSink`] backed by the plugin font cache and GPUI font hooks.
-pub struct LoaderFontSink;
+pub struct LoaderFontSink {
+    /// The engine's FontLoader toggle counter; odd means on.
+    toggle: Arc<AtomicU64>,
+}
+
+impl LoaderFontSink {
+    pub fn new(toggle: Arc<AtomicU64>) -> Self {
+        Self { toggle }
+    }
+}
 
 impl FontSink for LoaderFontSink {
     fn has_cached(&self, plugin: &str, slug: &str) -> bool {
@@ -253,6 +262,11 @@ impl FontSink for LoaderFontSink {
             return Err("add_fonts was not located".to_owned());
         }
         let _op = SINK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        // Under the lock: `Engine::apply` publishes the toggle before clearing,
+        // so an apply racing a disable cannot put the font back.
+        if self.toggle.load(Ordering::Acquire) % 2 == 0 {
+            return Err("font_loader is off".into());
+        }
         let cache = FontCache::new(cache_root(&Paths::resolve().data));
         let resolve_slot = |pack: Option<phoecord_core::FontPack>| {
             let Some(pack) = pack else {
@@ -914,7 +928,7 @@ pub(crate) mod tests {
     fn loader_font_sink_refuses_foreign_plugin_and_unready_hooks() {
         let _guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         reset_state();
-        let sink = LoaderFontSink;
+        let sink = LoaderFontSink::new(Arc::new(AtomicU64::new(0)));
         assert!(!sink.has_cached("other_plugin", "inter-reg-v1"));
         assert!(sink.apply("other_plugin", FontUpdate::default()).is_err());
         assert!(sink.apply(FONT_PLUGIN_ID, FontUpdate::default()).is_err());
@@ -957,7 +971,7 @@ pub(crate) mod tests {
         let log = Logger::from_env();
         let before = super::super::generation();
         assert!(!clear_override(&log));
-        LoaderFontSink.clear(FONT_PLUGIN_ID);
+        LoaderFontSink::new(Arc::new(AtomicU64::new(0))).clear(FONT_PLUGIN_ID);
         assert_eq!(super::super::generation(), before);
         assert!(!waiting());
         reset_state();
@@ -976,7 +990,7 @@ pub(crate) mod tests {
         let (done_tx, done_rx) = mpsc::channel();
         let clear_thread = std::thread::spawn(move || {
             started_tx.send(()).unwrap();
-            LoaderFontSink.clear(FONT_PLUGIN_ID);
+            LoaderFontSink::new(Arc::new(AtomicU64::new(0))).clear(FONT_PLUGIN_ID);
             done_tx.send(()).unwrap();
         });
         started_rx.recv().unwrap();

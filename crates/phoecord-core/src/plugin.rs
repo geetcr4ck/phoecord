@@ -1284,11 +1284,11 @@ pub trait Host {
         let _ = update;
         Err("Host::apply_fonts is not supported by this host".into())
     }
-    /// Whether the calling plugin is currently enabled, as the engine last published it.
-    /// `false` by default; a host that tracks enable state overrides it so a plugin
-    /// can drop in-flight work when it was switched off.
-    fn font_plugin_enabled(&self) -> bool {
-        false
+    /// The FontLoader enable counter as the engine last published it: the number and
+    /// whether it went on. The number rises on every toggle, so a plugin can tell a
+    /// re-enable from a repeated `READY`. `(0, false)` by default.
+    fn font_plugin_toggle(&self) -> (u64, bool) {
+        (0, false)
     }
 }
 

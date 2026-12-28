@@ -1339,8 +1339,8 @@ pub struct ProxyFontSink {
     state: Arc<FontState>,
     // Serializes apply's commit+publish against clear so disable cannot be resurrected.
     op: Mutex<()>,
-    /// Whether FontLoader is on, published by `Engine::apply` on the owning engine.
-    enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The engine's FontLoader toggle counter, published by `Engine::apply`.
+    toggle: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl ProxyFontSink {
@@ -1352,24 +1352,25 @@ impl ProxyFontSink {
             cache,
             state,
             op: Mutex::new(()),
-            enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            toggle: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
     /// Whether FontLoader is on, as `Engine::apply` last published.
     pub fn is_enabled(&self) -> bool {
-        self.enabled.load(std::sync::atomic::Ordering::Acquire)
+        self.toggle.load(std::sync::atomic::Ordering::Acquire) % 2 == 1
     }
 
-    /// Point the enabled flag at the owning engine's `Shared`, so `Engine::apply`
-    /// publishes to the sink directly. Call once, before `Engine::new`.
+    /// Point the toggle counter at the owning engine's `Shared`, so `Engine::apply`
+    /// raises it directly. Call once, before `Engine::new`.
     pub fn bind_enabled(&mut self, shared: &phoecord_transport::host::Shared) {
-        self.enabled = shared.font_plugin_enabled.clone();
+        self.toggle = shared.font_plugin_toggle.clone();
     }
 
-    /// Set the flag directly (tests, or a sink not yet bound to an engine).
-    pub fn set_enabled(&self, on: bool) {
-        self.enabled.store(on, std::sync::atomic::Ordering::Release);
+    /// Raise the counter (tests, or a sink not yet bound to an engine).
+    pub fn bump_toggle(&self) {
+        self.toggle
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -1424,11 +1425,12 @@ impl phoecord_transport::fonts::FontSink for ProxyFontSink {
         if plugin != phoecord_transport::fonts::FONT_PLUGIN_ID {
             return Err(format!("plugin {plugin:?} cannot apply fonts"));
         }
-        // Refuse while off: `clear` may already have run for this disable.
-        if !self.enabled.load(std::sync::atomic::Ordering::Acquire) {
+        let _op = self.op.lock().unwrap_or_else(PoisonError::into_inner);
+        // Under the lock: `Engine::apply` raises the toggle before clearing, so an
+        // apply racing a disable cannot put the font back.
+        if self.toggle.load(std::sync::atomic::Ordering::Acquire) % 2 == 0 {
             return Err("font_loader is off".into());
         }
-        let _op = self.op.lock().unwrap_or_else(PoisonError::into_inner);
         let main = stage_font(&self.cache, update.main.as_ref())?;
         let mono = stage_font(&self.cache, update.mono.as_ref())?;
         let main = commit_font(&self.cache, main)?;
@@ -2556,7 +2558,7 @@ mod tests {
         let root = cache_root(temp("fonts-push").parent().unwrap());
         let state = Arc::new(FontState::default());
         let sink = ProxyFontSink::new(FontCache::new(root.clone()), state.clone());
-        sink.set_enabled(true);
+        sink.bump_toggle();
         let valid_sfnt = sfnt_with_family("Inter");
 
         struct Loader<'a> {
@@ -2684,7 +2686,7 @@ mod tests {
             FontCache::new(root.clone()),
             state.clone(),
         ));
-        sink.set_enabled(true);
+        sink.bump_toggle();
 
         // Hold `op` to simulate an in-flight apply publishing after a concurrent clear arrives.
         let op_guard = sink.op.lock().unwrap();

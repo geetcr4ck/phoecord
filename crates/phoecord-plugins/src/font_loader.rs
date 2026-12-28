@@ -82,9 +82,12 @@ enum ResetKind {
     All,
 }
 
+/// The last applied settings beside the toggle number it was applied under.
+type ReadyTuple = ((String, String, bool), u64);
+
 pub struct FontLoader {
     manifest: Manifest,
-    ready_state: Mutex<Option<(String, String, bool)>>,
+    ready_state: Mutex<Option<ReadyTuple>>,
     ui: Mutex<WindowState>,
     /// Bumped on every reset: a download started before a disable must not apply after it.
     generation: Mutex<u64>,
@@ -96,7 +99,7 @@ impl FontLoader {
             PLUGIN_ID,
             "FontLoader",
             env!("CARGO_PKG_VERSION"),
-            "Loads fonts from Google Fonts into Phoenix",
+            "Loads fonts from Google Fonts into Phoenix. Switching it on again brings the font back on the next Discord connection; until then it is the theme default.",
         );
         m.authors = vec!["vmohammad".into(), "geetcr4ck".into()];
         m.vencord = None;
@@ -114,7 +117,7 @@ impl FontLoader {
             generation: Mutex::new(0),
         }
     }
-    fn lock_ready(&self) -> MutexGuard<'_, Option<(String, String, bool)>> {
+    fn lock_ready(&self) -> MutexGuard<'_, Option<ReadyTuple>> {
         self.ready_state
             .lock()
             .unwrap_or_else(|err| err.into_inner())
@@ -124,14 +127,15 @@ impl FontLoader {
         self.ui.lock().unwrap_or_else(|err| err.into_inner())
     }
 
-    fn sync_ready(&self, selected: &str, mono: &str, apply_code: bool) {
+    fn sync_ready(&self, host: &dyn Host, selected: &str, mono: &str, apply_code: bool) {
         let tuple = (
             selected.trim().to_string(),
             mono.trim().to_string(),
             apply_code,
         );
         let (main, mono_role) = effective_roles(&tuple.0, &tuple.1, tuple.2);
-        *self.lock_ready() = (main.is_some() || mono_role.is_some()).then_some(tuple);
+        *self.lock_ready() =
+            (main.is_some() || mono_role.is_some()).then(|| (tuple, host.font_plugin_toggle().0));
     }
 
     fn draw(&self, host: &dyn Host) -> Modal {
@@ -421,7 +425,7 @@ impl FontLoader {
         let save_err = host
             .set_setting(setting_key, Val::Str(family.clone()))
             .err();
-        self.sync_ready(&selected, &mono, apply_code);
+        self.sync_ready(host, &selected, &mono, apply_code);
         let target_label = host.t(target_key, &[]);
         let mut st = self.lock_ui();
         st.selected = selected;
@@ -470,7 +474,7 @@ impl FontLoader {
         let save_err = host
             .set_setting(SETTING_APPLY_CODE, Val::Bool(next_apply))
             .err();
-        self.sync_ready(&selected, &mono, next_apply);
+        self.sync_ready(host, &selected, &mono, next_apply);
         let state = host.t(
             if next_apply {
                 "font_loader-value-on"
@@ -561,7 +565,7 @@ impl FontLoader {
             }
         }
 
-        self.sync_ready(&next_selected, &next_mono, next_apply);
+        self.sync_ready(host, &next_selected, &next_mono, next_apply);
         let mut st = self.lock_ui();
         st.selected = next_selected;
         st.mono = next_mono;
@@ -664,12 +668,8 @@ impl FontLoader {
     }
 
     fn on_ready(&self, host: &mut dyn Host) {
-        // Disabled (Engine::apply cleared the sink): drop the ready state so a
-        // re-enable re-applies from the cache instead of returning early below.
-        if !host.font_plugin_enabled() {
-            *self.lock_ready() = None;
-            return;
-        }
+        // A disabled plugin never gets here: the chain runs only what is on.
+        let (toggle, _) = host.font_plugin_toggle();
         let selected = setting_str(host, SETTING_SELECTED);
         let mono = setting_str(host, SETTING_MONO);
         let apply_code = host
@@ -681,7 +681,9 @@ impl FontLoader {
             mono.trim().to_string(),
             apply_code,
         );
-        if self.lock_ready().as_ref() == Some(&tuple) {
+        // Same settings under the same toggle: nothing to do. A re-enable raises the
+        // toggle, so this misses and the font is applied again from the cache.
+        if self.lock_ready().as_ref() == Some(&(tuple.clone(), toggle)) {
             return;
         }
 
@@ -693,7 +695,7 @@ impl FontLoader {
 
         let missing = missing_roles(host, main.as_deref(), mono_role.as_deref(), None);
         if !missing.is_empty() {
-            *self.lock_ready() = Some(tuple);
+            *self.lock_ready() = Some((tuple, toggle));
             let families = missing.join(", ");
             let body = host.t("font_loader-missing-cached", &[("families", &families)]);
             host.notify("FontLoader", &body);
@@ -706,11 +708,12 @@ impl FontLoader {
         };
         let generation = *self.lock_generation();
         match host.apply_fonts(update) {
-            Ok(()) if *self.lock_generation() == generation => *self.lock_ready() = Some(tuple),
+            Ok(()) if *self.lock_generation() == generation => {
+                *self.lock_ready() = Some((tuple, toggle))
+            }
             Ok(()) => {
                 // Disabled while applying: the sink already cleared, and the next
-                // READY after re-enable re-applies from the cache (ready_state is
-                // reset by `clear` on disable, not left stale).
+                // READY after re-enable re-applies from the cache (the toggle differs).
             }
             Err(err) => host.log(&format!("FontLoader: failed to apply cached fonts: {err}")),
         }
@@ -1302,7 +1305,7 @@ mod tests {
         apply_error: Option<String>,
         fetch_answers: HashMap<String, HostResponse>,
         fetch_calls: Vec<FetchCall>,
-        enabled: bool,
+        toggle: u64,
         draws_modals: bool,
         modals: Vec<Modal>,
         notes: Vec<(String, String)>,
@@ -1321,7 +1324,8 @@ mod tests {
         }
 
         fn with_enabled(mut self, on: bool) -> Self {
-            self.enabled = on;
+            // The engine raises the counter on each toggle, odd for on.
+            self.toggle = u64::from(on);
             self
         }
 
@@ -1352,8 +1356,8 @@ mod tests {
     }
 
     impl Host for FakeHost {
-        fn font_plugin_enabled(&self) -> bool {
-            self.enabled
+        fn font_plugin_toggle(&self) -> (u64, bool) {
+            (self.toggle, self.toggle % 2 == 1)
         }
 
         fn setting(&self, key: &str) -> Option<Val> {
@@ -1434,6 +1438,10 @@ mod tests {
     }
 
     fn fire_ready(plugin: &FontLoader, host: &mut dyn Host) {
+        // The chain runs only what is on: a disabled plugin gets no READY.
+        if !host.font_plugin_toggle().1 {
+            return;
+        }
         let mut payload = Val::from_json(serde_json::json!({"op": 0, "t": "READY", "d": {}}));
         let mut extra = Vec::new();
         assert_eq!(
@@ -1681,12 +1689,12 @@ mod tests {
         fire_ready(&plugin, &mut host);
         assert_eq!(host.applied.len(), 1);
 
-        // Off then on again re-applies from the cache: a READY while disabled
-        // drops the ready state instead of returning early on the stale tuple.
-        host.enabled = false;
+        // Off then on again re-applies from the cache: the toggle rises on the
+        // re-enable, so the stored tuple no longer matches and READY re-applies.
+        host.toggle += 1;
         fire_ready(&plugin, &mut host);
         assert_eq!(host.applied.len(), 1);
-        host.enabled = true;
+        host.toggle += 1;
         fire_ready(&plugin, &mut host);
         assert_eq!(host.applied.len(), 2);
         assert!(host.fetch_calls.is_empty());
@@ -1695,9 +1703,8 @@ mod tests {
     #[test]
     fn stale_download_after_disable_is_not_applied() {
         // A download that completes after the plugin was switched off must not
-        // apply: `on_ready` drops the ready state while disabled, so the next
-        // READY after re-enable re-applies from the cache instead of returning
-        // early on a stale tuple.
+        // apply: the next READY after re-enable re-applies from the cache, because
+        // the toggle rose and the stored tuple no longer matches.
         let plugin = FontLoader::new();
         let mut host = FakeHost::default()
             .with_enabled(true)
@@ -1706,14 +1713,15 @@ mod tests {
         fire_ready(&plugin, &mut host);
         assert_eq!(host.applied.len(), 1);
 
-        // Disable: the engine clears the sink and publishes off.
-        host.enabled = false;
+        // Off: the toggle rises, and a READY with no roles is a no-op.
+        host.toggle += 1;
         fire_ready(&plugin, &mut host);
         assert_eq!(host.applied.len(), 1);
-        assert!(plugin.lock_ready().is_none());
+        assert_eq!(plugin.lock_ready().as_ref().map(|(_, n)| *n), Some(1));
 
-        // Re-enable: the font comes back from the cache, no fetch.
-        host.enabled = true;
+        // On again: the toggle differs from the stored one, so READY re-applies
+        // from the cache instead of returning early on the old tuple.
+        host.toggle += 1;
         fire_ready(&plugin, &mut host);
         assert_eq!(host.applied.len(), 2);
         assert!(host.fetch_calls.is_empty());

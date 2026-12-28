@@ -160,7 +160,9 @@ pub fn engine_from(
     shared.streamer_mode = Arc::new(crate::hooks::streamer_mode::SharedSink);
     #[cfg(native_hooks)]
     {
-        shared.fonts = Arc::new(crate::hooks::element_rules::fonts::LoaderFontSink);
+        shared.fonts = Arc::new(crate::hooks::element_rules::fonts::LoaderFontSink::new(
+            shared.font_plugin_toggle.clone(),
+        ));
     }
     let soundboard = cfg.is_enabled(phoecord_plugins::soundboard_to_voice::PLUGIN_ID);
     let engine = Arc::new(Engine::new(
