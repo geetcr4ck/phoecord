@@ -168,11 +168,12 @@ impl Modals {
         modal.check().map_err(|e| e.to_string())?;
         let mut replaced = None;
         // A redraw under the same id (a keep-open button) keeps what the user typed:
-        // the field still shows it, and the next button has to say it again.
+        // the field still shows it, and the next button has to say it again. Cloned, not
+        // taken, so the replaced modal still says its fields as it closes.
         let mut kept_typed = HashMap::new();
         if let Some(at) = self.find(plugin, &modal.id) {
             replaced = Some(self.open[at].seq);
-            std::mem::swap(&mut kept_typed, &mut self.open[at].typed);
+            kept_typed = self.open[at].typed.clone();
             self.finish(at, Some(CloseReason::Replaced));
         }
         let mine = self.open.iter().filter(|o| o.plugin == plugin).count();
