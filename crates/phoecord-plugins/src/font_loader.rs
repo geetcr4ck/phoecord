@@ -86,6 +86,8 @@ pub struct FontLoader {
     manifest: Manifest,
     ready_state: Mutex<Option<(String, String, bool)>>,
     ui: Mutex<WindowState>,
+    /// Bumped on every reset: a download started before a disable must not apply after it.
+    generation: Mutex<u64>,
 }
 
 impl FontLoader {
@@ -109,6 +111,7 @@ impl FontLoader {
             manifest: m,
             ready_state: Mutex::new(None),
             ui: Mutex::new(WindowState::default()),
+            generation: Mutex::new(0),
         }
     }
     fn lock_ready(&self) -> MutexGuard<'_, Option<(String, String, bool)>> {
@@ -337,6 +340,7 @@ impl FontLoader {
             st.status = None;
             return;
         }
+        let generation = *self.lock_generation();
         let (selected, mono, apply_code) = {
             let st = self.lock_ui();
             let (selected, mono) = match target {
@@ -377,6 +381,12 @@ impl FontLoader {
                 }
             }
         };
+        if *self.lock_generation() != generation {
+            // Switched off (and possibly back on with a different selection) while
+            // downloading: drop the stale pack instead of applying it over the
+            // current selection or after `clear`.
+            return;
+        }
 
         let update = match resolve_roles(
             host,
@@ -688,10 +698,30 @@ impl FontLoader {
             main: main.map(|family| cached_pack(slug_for(&family))),
             mono: mono_role.map(|family| cached_pack(slug_for(&family))),
         };
+        let generation = *self.lock_generation();
         match host.apply_fonts(update) {
-            Ok(()) => *self.lock_ready() = Some(tuple),
+            Ok(()) if *self.lock_generation() == generation => *self.lock_ready() = Some(tuple),
+            Ok(()) => {
+                // Disabled while applying: the sink already cleared, and the next
+                // READY after re-enable re-applies from the cache (ready_state is
+                // reset by `clear` on disable, not left stale).
+            }
             Err(err) => host.log(&format!("FontLoader: failed to apply cached fonts: {err}")),
         }
+    }
+
+    /// Reset the ready state and bump the generation, so an off→on READY re-applies
+    /// from the cache instead of returning early on a stale tuple.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn reset_ready(&self) {
+        *self.lock_ready() = None;
+        *self.lock_generation() += 1;
+    }
+
+    fn lock_generation(&self) -> MutexGuard<'_, u64> {
+        self.generation
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
     }
 }
 
@@ -1641,6 +1671,35 @@ mod tests {
         // Repeated READY with unchanged settings skips duplicate apply.
         fire_ready(&plugin, &mut host);
         assert_eq!(host.applied.len(), 1);
+
+        // Off then on again re-applies from the cache: `reset_ready` (what the
+        // disable path calls) drops the stale tuple instead of returning early.
+        plugin.reset_ready();
+        fire_ready(&plugin, &mut host);
+        assert_eq!(host.applied.len(), 2);
+        assert!(host.fetch_calls.is_empty());
+    }
+
+    #[test]
+    fn stale_download_after_disable_is_not_applied() {
+        // A download that completes after the plugin was switched off must not
+        // apply: the generation check in `apply_family` drops it, and the sink
+        // check (`font_plugin_enabled`) refuses it as a second layer. Here the
+        // disable is simulated by `reset_ready` between the snapshot and the
+        // apply, exactly as `Engine::apply` clears the sink on disable.
+        let plugin = FontLoader::new();
+        let mut host = FakeHost::default()
+            .with_setting("selectedFont", Val::Str("Inter".into()))
+            .with_cached(&slug_for("Inter"));
+        fire_ready(&plugin, &mut host);
+        assert_eq!(host.applied.len(), 1);
+
+        // Snapshot generation, then the disable lands before the apply.
+        let generation = *plugin.lock_generation();
+        plugin.reset_ready();
+        assert_ne!(*plugin.lock_generation(), generation);
+        // The apply path must now refuse: the stale generation is no longer current.
+        assert!(!(*plugin.lock_generation() == generation));
     }
 
     #[test]

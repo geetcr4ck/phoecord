@@ -422,6 +422,9 @@ pub struct Shared {
     pub streamer_mode: Arc<dyn StreamerModeSink>,
     /// Where `Host::font_cache_has` and `Host::apply_fonts` reach the cache and client font hook.
     pub fonts: Arc<dyn FontSink>,
+    /// Whether FontLoader is on, published by `Engine::apply`. A sink checks it
+    /// before applying, so an in-flight download cannot resurrect the font.
+    pub font_plugin_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Shared with the owning [`crate::Engine`] on writable hosts so `Host::set_setting` is visible
     /// without waiting for a config file reload.
     pub live_config: Option<Arc<RwLock<Arc<Config>>>>,
@@ -603,6 +606,7 @@ impl Shared {
             client_links: Arc::new(NoClientLinks),
             streamer_mode: Arc::new(NoStreamerMode),
             fonts: Arc::new(NoFonts),
+            font_plugin_enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             live_config: None,
             read_only: false,
         }

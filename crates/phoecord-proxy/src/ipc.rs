@@ -1339,6 +1339,8 @@ pub struct ProxyFontSink {
     state: Arc<FontState>,
     // Serializes apply's commit+publish against clear so disable cannot be resurrected.
     op: Mutex<()>,
+    /// Whether FontLoader is on, published by `Engine::apply` on the owning engine.
+    enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ProxyFontSink {
@@ -1350,7 +1352,24 @@ impl ProxyFontSink {
             cache,
             state,
             op: Mutex::new(()),
+            enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Whether FontLoader is on, as `Engine::apply` last published.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Point the enabled flag at the owning engine's `Shared`, so `Engine::apply`
+    /// publishes to the sink directly. Call once, before `Engine::new`.
+    pub fn bind_enabled(&mut self, shared: &phoecord_transport::host::Shared) {
+        self.enabled = shared.font_plugin_enabled.clone();
+    }
+
+    /// Set the flag directly (tests, or a sink not yet bound to an engine).
+    pub fn set_enabled(&self, on: bool) {
+        self.enabled.store(on, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -1404,6 +1423,13 @@ impl phoecord_transport::fonts::FontSink for ProxyFontSink {
     fn apply(&self, plugin: &str, update: phoecord_core::FontUpdate) -> Result<(), String> {
         if plugin != phoecord_transport::fonts::FONT_PLUGIN_ID {
             return Err(format!("plugin {plugin:?} cannot apply fonts"));
+        }
+        // Refuse while off: `clear` may already have run for this disable.
+        if !self
+            .enabled
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err("font_loader is off".into());
         }
         let _op = self.op.lock().unwrap_or_else(PoisonError::into_inner);
         let main = stage_font(&self.cache, update.main.as_ref())?;
@@ -2533,6 +2559,7 @@ mod tests {
         let root = cache_root(temp("fonts-push").parent().unwrap());
         let state = Arc::new(FontState::default());
         let sink = ProxyFontSink::new(FontCache::new(root.clone()), state.clone());
+        sink.set_enabled(true);
         let valid_sfnt = sfnt_with_family("Inter");
 
         struct Loader<'a> {
@@ -2660,6 +2687,7 @@ mod tests {
             FontCache::new(root.clone()),
             state.clone(),
         ));
+        sink.set_enabled(true);
 
         // Hold `op` to simulate an in-flight apply publishing after a concurrent clear arrives.
         let op_guard = sink.op.lock().unwrap();
