@@ -169,6 +169,7 @@ impl FontLoader {
         };
 
         let mut modal = Modal::new(WINDOW, host.t("font_loader-window-title", &[]))
+            .keep_typed_on_redraw()
             .with(ModalItem::Muted(host.t(
                 "font_loader-active-ui",
                 &[("font", &clip_text(ui_font, MAX_STATUS_TEXT))],
