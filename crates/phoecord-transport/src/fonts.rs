@@ -733,7 +733,7 @@ mod tests {
         let target_dir = root.join("inter-reg-v1");
         let alias_dir = root.join("alias-reg-v1");
         #[cfg(unix)]
-        let mut dir_redirect_created = true;
+        let dir_redirect_created = true;
         #[cfg(windows)]
         let mut dir_redirect_created = false;
         #[cfg(unix)]
@@ -781,7 +781,7 @@ mod tests {
         let target_file = target_dir.join("Inter-400.ttf");
         let alias_file = other.join("Alias-400.ttf");
         #[cfg(unix)]
-        let mut file_symlink_created = true;
+        let file_symlink_created = true;
         #[cfg(windows)]
         let mut file_symlink_created = false;
         #[cfg(unix)]
@@ -812,7 +812,7 @@ mod tests {
         let target_manifest = target_dir.join("manifest.json");
         let alias_manifest = other.join("manifest.json");
         #[cfg(unix)]
-        let mut manifest_symlink_created = true;
+        let manifest_symlink_created = true;
         #[cfg(windows)]
         let mut manifest_symlink_created = false;
         #[cfg(unix)]
