@@ -141,6 +141,7 @@ pub fn read_pushes<R: BufRead>(
 ) -> String {
     let mut seen_generation: Option<u64> = None;
     let mut rejected_generation: Option<u64> = None;
+    let mut ever_set = false;
     loop {
         match ipc::read_line(r) {
             Err(e) => return format!("read failed: {e}"),
@@ -155,24 +156,37 @@ pub fn read_pushes<R: BufRead>(
                     if seen_generation == Some(generation) {
                         continue;
                     }
+                    // An empty push before any override was ever set is a no-op:
+                    // no sync, no redraw. After an override existed, an empty
+                    // push must still clear it.
+                    if !ever_set && main.is_none() && mono.is_none() {
+                        seen_generation = Some(generation);
+                        continue;
+                    }
                     let validated = validate_slot(main, cache_dir)
                         .and_then(|m| validate_slot(mono, cache_dir).map(|o| (m, o)));
                     match validated {
-                        Ok((main, mono)) => match apply(main, mono) {
-                            Ok(()) => {
-                                seen_generation = Some(generation);
-                                rejected_generation = None;
-                            }
-                            Err(why) => {
-                                // Not seen: a later push retries. Log once per generation.
-                                if rejected_generation != Some(generation) {
-                                    crate::log::Logger::from_env().log(&format!(
-                                        "fonts feed: could not apply generation {generation} ({why})"
-                                    ));
-                                    rejected_generation = Some(generation);
+                        Ok((main, mono)) => {
+                            let had_override = main.is_some() || mono.is_some();
+                            match apply(main, mono) {
+                                Ok(()) => {
+                                    seen_generation = Some(generation);
+                                    rejected_generation = None;
+                                    if had_override {
+                                        ever_set = true;
+                                    }
+                                }
+                                Err(why) => {
+                                    // Not seen: a later push retries. Log once per generation.
+                                    if rejected_generation != Some(generation) {
+                                        crate::log::Logger::from_env().log(&format!(
+                                            "fonts feed: could not apply generation {generation} ({why})"
+                                        ));
+                                        rejected_generation = Some(generation);
+                                    }
                                 }
                             }
-                        },
+                        }
                         Err(why) => {
                             // Keep `seen_generation` unchanged so a later fixed push can apply,
                             // but log each refused generation once to avoid keep-alive spam.
@@ -214,6 +228,12 @@ fn subscribe_forever() {
         if is_in_process() {
             return;
         }
+        if !plugin_enabled() {
+            // Off: stay subscribed but inert; re-check on the next reconnect.
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(RECONNECT_MAX);
+            continue;
+        }
         if let Ok(mut f) = crate::pipe::connect_waiting(&name)
             && let Ok(line) = ipc::encode_line(&Msg::FontsSub)
             && f.write_all(&line).and_then(|()| f.flush()).is_ok()
@@ -245,11 +265,23 @@ fn subscribe_forever() {
     }
 }
 
-/// Starts the proxy font subscription thread once per process; no-op in in-process mode.
+/// Whether FontLoader is on in the live config. A file that cannot be read is
+/// treated as off, so a broken config does not start the feed.
+#[cfg(native_hooks)]
+fn plugin_enabled() -> bool {
+    phoecord_transport::config::Config::load(&phoecord_transport::config::Paths::resolve().config)
+        .is_ok_and(|cfg| cfg.is_enabled(phoecord_transport::fonts::FONT_PLUGIN_ID))
+}
+
+/// Starts the proxy font subscription thread once per process; no-op in in-process
+/// mode or while FontLoader is off. Idempotent: repeated calls (enable twice, or
+/// enable→disable→enable) spawn nothing new, because `STARTED` is a `OnceLock`.
+/// Disable leaves the thread running but inert: `subscribe_forever` re-checks
+/// `plugin_enabled` before subscribing, so a push while off is not applied.
 #[cfg(native_hooks)]
 pub fn start() {
     static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    if is_in_process() {
+    if is_in_process() || !plugin_enabled() {
         return;
     }
     STARTED.get_or_init(|| {
@@ -261,6 +293,13 @@ pub fn start() {
                 .log(&format!("fonts feed: proxy subscription not started ({e})"));
         }
     });
+}
+
+/// Starts the feed if FontLoader is on now (called from the enable transition);
+/// a no-op when it is off or already started.
+#[cfg(native_hooks)]
+pub fn start_if_enabled() {
+    start();
 }
 
 #[cfg(test)]
@@ -353,6 +392,44 @@ mod tests {
                 Some(("Inter".into(), vec![inter_path])),
                 Some(("JetBrains Mono".into(), vec![mono_path])),
             )
+        );
+    }
+
+    #[test]
+    fn empty_push_before_any_override_does_not_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut applied = 0;
+        let bytes = [push_line(1, None, None), push_line(2, None, None)].concat();
+        let why = read_pushes(&mut Cursor::new(bytes), dir.path(), |_, _| {
+            applied += 1;
+            Ok(())
+        });
+        assert_eq!(why, "closed");
+        assert_eq!(applied, 0);
+    }
+
+    #[test]
+    fn empty_push_after_an_override_clears_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let inter_path = write_pack_file(dir.path(), "inter-v1", "Inter-400.ttf", "Inter");
+        let inter = WireFontPack {
+            family: "Inter".into(),
+            slug: "inter-v1".into(),
+            files: vec!["Inter-400.ttf".into()],
+        };
+        let bytes = [push_line(1, Some(inter), None), push_line(2, None, None)].concat();
+        let mut applied = Vec::new();
+        let why = read_pushes(&mut Cursor::new(bytes), dir.path(), |m, o| {
+            applied.push((m, o));
+            Ok(())
+        });
+        assert_eq!(why, "closed");
+        assert_eq!(
+            applied,
+            vec![
+                (Some(("Inter".into(), vec![inter_path])), None),
+                (None, None),
+            ]
         );
     }
 
@@ -513,11 +590,13 @@ mod tests {
         std::fs::write(&real_file, sfnt_with_family("Inter")).unwrap();
 
         let alias_dir = dir.path().join("alias-v1");
+        #[cfg(unix)]
+        let dir_redirect_created = true;
+        #[cfg(windows)]
         let mut dir_redirect_created = false;
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&real_dir, &alias_dir).unwrap();
-            dir_redirect_created = true;
         }
         #[cfg(windows)]
         {
@@ -562,11 +641,13 @@ mod tests {
         }
 
         let alias_file = real_dir.join("Alias-400.ttf");
+        #[cfg(unix)]
+        let file_symlink_created = true;
+        #[cfg(windows)]
         let mut file_symlink_created = false;
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&real_file, &alias_file).unwrap();
-            file_symlink_created = true;
         }
         #[cfg(windows)]
         {

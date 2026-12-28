@@ -188,11 +188,15 @@ pub fn overlay_surface(
     // The element rules' hover boxes, `::before` and `::after` and font files are made with them.
     #[cfg(native_hooks)]
     crate::hooks::element_rules::layout::set_builders(builders);
-    // Start after builders are installed so `hand_over` can allocate font lists.
-    #[cfg(native_hooks)]
-    crate::hooks::fonts_feed::start();
     let paths = Paths::resolve();
     let config = Config::load(&paths.config).unwrap_or_default();
+    // Start after builders are installed so `hand_over` can allocate font lists,
+    // and only when FontLoader is on: the feed is the proxy subscription for it.
+    // Enabling it later goes through `fonts_feed::start_if_enabled` (observer refresh).
+    #[cfg(native_hooks)]
+    if config.is_enabled(phoecord_transport::fonts::FONT_PLUGIN_ID) {
+        crate::hooks::fonts_feed::start();
+    }
     let lang = crate::ui::settings::language(&config);
     // PhoeCord's own updates, told as toasts (2.4.5, 2026-12-11).
     crate::ui::update_notice::watch(

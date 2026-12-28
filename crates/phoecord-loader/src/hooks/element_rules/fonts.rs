@@ -1071,11 +1071,13 @@ pub(crate) mod tests {
         std::fs::write(&real_file, sfnt_with_family("Inter")).unwrap();
 
         let alias_dir = dir.path().join("alias");
+        #[cfg(unix)]
+        let dir_redirect_created = true;
+        #[cfg(windows)]
         let mut dir_redirect_created = false;
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&real_dir, &alias_dir).unwrap();
-            dir_redirect_created = true;
         }
         #[cfg(windows)]
         {
@@ -1105,11 +1107,13 @@ pub(crate) mod tests {
         }
 
         let alias_file = real_dir.join("Link-400.ttf");
+        #[cfg(unix)]
+        let file_symlink_created = true;
+        #[cfg(windows)]
         let mut file_symlink_created = false;
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&real_file, &alias_file).unwrap();
-            file_symlink_created = true;
         }
         #[cfg(windows)]
         {
