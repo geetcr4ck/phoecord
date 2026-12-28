@@ -151,7 +151,9 @@ fn a_selected_page_is_highlighted_and_no_client_row_is() {
     let selected: Vec<bool> = stand_in::take().rows.iter().map(|r| r.selected).collect();
     assert_eq!(
         selected,
-        [false, false, false, true, false, false, false, false, false, false]
+        [
+            false, false, false, true, false, false, false, false, false, false
+        ]
     );
     let client: Vec<u8> = [1, 2, 4].map(|i| list.items()[i].byte(0xa2)).to_vec();
     assert_eq!(client, [0, 0, 0]);
