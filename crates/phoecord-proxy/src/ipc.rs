@@ -1425,10 +1425,7 @@ impl phoecord_transport::fonts::FontSink for ProxyFontSink {
             return Err(format!("plugin {plugin:?} cannot apply fonts"));
         }
         // Refuse while off: `clear` may already have run for this disable.
-        if !self
-            .enabled
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        if !self.enabled.load(std::sync::atomic::Ordering::Acquire) {
             return Err("font_loader is off".into());
         }
         let _op = self.op.lock().unwrap_or_else(PoisonError::into_inner);
