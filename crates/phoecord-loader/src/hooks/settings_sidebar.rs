@@ -371,13 +371,13 @@ pub static SELECTION: Selection = Selection::new();
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Labels {
     pub heading: &'static str,
-    pub pages: [&'static str; 9],
+    pub pages: [&'static str; 10],
 }
 
 impl Labels {
     /// `ui` gives a key's text. `None` when a string cannot be kept ([`intern`] is full).
     pub fn new(ui: &dyn Fn(&str) -> String) -> Option<Labels> {
-        let mut pages = [""; 9];
+        let mut pages = [""; 10];
         for (slot, page) in pages.iter_mut().zip(PhoeCordPage::ALL) {
             *slot = intern(&ui(page.title_key()))?;
         }
@@ -432,7 +432,7 @@ pub struct Sidebar {
     functions: Functions,
     /// The address a client page row carries.
     row_vtable: usize,
-    wrappers: &'static [VTable; 10],
+    wrappers: &'static [VTable; 11],
     captures: CaptureLayout,
 }
 
