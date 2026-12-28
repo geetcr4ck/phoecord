@@ -55,7 +55,16 @@ fn reload_config_once(engine: &Engine, path: &Path, last: &mut ConfigStamp, log:
     if now.is_none() {
         return;
     }
-    match Config::load(path) {
+    // An empty file is an editor mid-save, not a config: keep the running one.
+    if let Ok(meta) = std::fs::metadata(path)
+        && meta.len() == 0
+    {
+        return;
+    }
+    // Reload under the config lock, so a plugin saving a setting at the same
+    // moment cannot interleave with the read and lose its write.
+    let cfg = engine.shared.with_config_lock(|| Config::load(path));
+    match cfg {
         Ok(cfg) => {
             engine.apply(cfg);
             let on = engine.chain.enabled_ids();
@@ -777,6 +786,46 @@ mod tests {
         )
         .unwrap();
         wait_until(|| engine.cfg().is_enabled(id));
+
+        drop(engine);
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(p.config.parent().unwrap());
+    }
+
+    #[test]
+    fn in_process_config_reloader_ignores_an_empty_file_mid_save() {
+        let p = paths("reloader-empty");
+        let id = phoecord_transport::fonts::FONT_PLUGIN_ID;
+        std::fs::write(&p.config, format!("[plugins.{id}]\nenabled = true\n")).unwrap();
+        let mut shared = Shared::new(p.data.join("plugins"));
+        shared.config_path = p.config.clone();
+        let cfg = Config::load(&p.config).unwrap();
+        let engine = Arc::new(Engine::new(Chain::new(Vec::new()), shared, cfg));
+        assert!(engine.cfg().is_enabled(id));
+
+        let (logged, raw_log) = lines();
+        let log: LogFn = Arc::new(move |line: &str| {
+            raw_log(line);
+        });
+        let handle = spawn_config_reloader_every(
+            Arc::downgrade(&engine),
+            p.config.clone(),
+            std::time::Duration::from_millis(15),
+            log,
+        )
+        .expect("reloader thread");
+
+        // Empty file (editor mid-save) must not clobber the running config.
+        std::fs::write(&p.config, "").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(90));
+        assert!(
+            engine.cfg().is_enabled(id),
+            "empty file must not turn the plugin off"
+        );
+        assert!(
+            logged.lock().unwrap().is_empty(),
+            "no reload should be logged"
+        );
 
         drop(engine);
         handle.join().unwrap();
