@@ -1284,6 +1284,12 @@ pub trait Host {
         let _ = update;
         Err("Host::apply_fonts is not supported by this host".into())
     }
+    /// Whether the calling plugin is currently enabled, as the engine last published it.
+    /// `false` by default; a host that tracks enable state overrides it so a plugin
+    /// can drop in-flight work when it was switched off.
+    fn font_plugin_enabled(&self) -> bool {
+        false
+    }
 }
 
 /// The host side of [`Host`] that only the plugin chain uses: plugins get `&mut dyn Host` and

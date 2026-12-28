@@ -664,6 +664,12 @@ impl FontLoader {
     }
 
     fn on_ready(&self, host: &mut dyn Host) {
+        // Disabled (Engine::apply cleared the sink): drop the ready state so a
+        // re-enable re-applies from the cache instead of returning early below.
+        if !host.font_plugin_enabled() {
+            *self.lock_ready() = None;
+            return;
+        }
         let selected = setting_str(host, SETTING_SELECTED);
         let mono = setting_str(host, SETTING_MONO);
         let apply_code = host
@@ -708,14 +714,6 @@ impl FontLoader {
             }
             Err(err) => host.log(&format!("FontLoader: failed to apply cached fonts: {err}")),
         }
-    }
-
-    /// Reset the ready state and bump the generation, so an off→on READY re-applies
-    /// from the cache instead of returning early on a stale tuple.
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn reset_ready(&self) {
-        *self.lock_ready() = None;
-        *self.lock_generation() += 1;
     }
 
     fn lock_generation(&self) -> MutexGuard<'_, u64> {
@@ -1304,6 +1302,7 @@ mod tests {
         apply_error: Option<String>,
         fetch_answers: HashMap<String, HostResponse>,
         fetch_calls: Vec<FetchCall>,
+        enabled: bool,
         draws_modals: bool,
         modals: Vec<Modal>,
         notes: Vec<(String, String)>,
@@ -1318,6 +1317,11 @@ mod tests {
 
         fn with_cached(mut self, slug: &str) -> Self {
             self.cached.insert(slug.into());
+            self
+        }
+
+        fn with_enabled(mut self, on: bool) -> Self {
+            self.enabled = on;
             self
         }
 
@@ -1348,6 +1352,10 @@ mod tests {
     }
 
     impl Host for FakeHost {
+        fn font_plugin_enabled(&self) -> bool {
+            self.enabled
+        }
+
         fn setting(&self, key: &str) -> Option<Val> {
             self.settings.get(key).cloned()
         }
@@ -1651,6 +1659,7 @@ mod tests {
 
         let slug = slug_for("Inter");
         let mut host = FakeHost::default()
+            .with_enabled(true)
             .with_setting("selectedFont", Val::Str("Inter".into()))
             .with_setting("applyOnCodeBlocks", Val::Bool(true))
             .with_cached(&slug);
@@ -1672,9 +1681,12 @@ mod tests {
         fire_ready(&plugin, &mut host);
         assert_eq!(host.applied.len(), 1);
 
-        // Off then on again re-applies from the cache: `reset_ready` (what the
-        // disable path calls) drops the stale tuple instead of returning early.
-        plugin.reset_ready();
+        // Off then on again re-applies from the cache: a READY while disabled
+        // drops the ready state instead of returning early on the stale tuple.
+        host.enabled = false;
+        fire_ready(&plugin, &mut host);
+        assert_eq!(host.applied.len(), 1);
+        host.enabled = true;
         fire_ready(&plugin, &mut host);
         assert_eq!(host.applied.len(), 2);
         assert!(host.fetch_calls.is_empty());
@@ -1683,29 +1695,35 @@ mod tests {
     #[test]
     fn stale_download_after_disable_is_not_applied() {
         // A download that completes after the plugin was switched off must not
-        // apply: the generation check in `apply_family` drops it, and the sink
-        // check (`font_plugin_enabled`) refuses it as a second layer. Here the
-        // disable is simulated by `reset_ready` between the snapshot and the
-        // apply, exactly as `Engine::apply` clears the sink on disable.
+        // apply: `on_ready` drops the ready state while disabled, so the next
+        // READY after re-enable re-applies from the cache instead of returning
+        // early on a stale tuple.
         let plugin = FontLoader::new();
         let mut host = FakeHost::default()
+            .with_enabled(true)
             .with_setting("selectedFont", Val::Str("Inter".into()))
             .with_cached(&slug_for("Inter"));
         fire_ready(&plugin, &mut host);
         assert_eq!(host.applied.len(), 1);
 
-        // Snapshot generation, then the disable lands before the apply.
-        let generation = *plugin.lock_generation();
-        plugin.reset_ready();
-        assert_ne!(*plugin.lock_generation(), generation);
-        // The apply path must now refuse: the stale generation is no longer current.
-        assert!(!(*plugin.lock_generation() == generation));
+        // Disable: the engine clears the sink and publishes off.
+        host.enabled = false;
+        fire_ready(&plugin, &mut host);
+        assert_eq!(host.applied.len(), 1);
+        assert!(plugin.lock_ready().is_none());
+
+        // Re-enable: the font comes back from the cache, no fetch.
+        host.enabled = true;
+        fire_ready(&plugin, &mut host);
+        assert_eq!(host.applied.len(), 2);
+        assert!(host.fetch_calls.is_empty());
     }
 
     #[test]
     fn ready_with_cache_miss_notifies_once_without_fetching() {
         let plugin = FontLoader::new();
         let mut host = FakeHost::default()
+            .with_enabled(true)
             .with_setting("selectedFont", Val::Str("Inter".into()))
             .with_setting("monoFont", Val::Str("JetBrains Mono".into()))
             .with_cached(&slug_for("Inter"));

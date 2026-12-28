@@ -922,6 +922,12 @@ impl Host for ProxyHost<'_> {
         self.shared.fonts.apply(&self.plugin, update)
     }
 
+    fn font_plugin_enabled(&self) -> bool {
+        self.shared
+            .font_plugin_enabled
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn notify(&mut self, title: &str, body: &str) {
         let ok = self
             .shared
