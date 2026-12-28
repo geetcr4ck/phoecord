@@ -429,14 +429,24 @@ fn is_symlink_or_reparse(path: &Path) -> bool {
     })
 }
 
+/// Strips the `\\?\` verbatim prefix only before a drive letter (`\\?\C:\...` → `C:\...`).
+/// `\\?\UNC\...` is a network share: left untouched so the network check still refuses it.
+fn strip_verbatim_drive(path: &str) -> &str {
+    let rest = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let is_drive = rest.as_bytes().get(1).is_some_and(|&b| b == b':')
+        && rest
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic());
+    if is_drive { rest } else { path }
+}
+
 fn stage_from_cache(path: &Path, cache_dir: &Path) -> Result<StagedFont, String> {
     // Callers hand over `canonicalize()` results, which on Windows carry the
-    // `\\?\` prefix; that is a local path, not a UNC share. Strip it before
-    // the network check so a cached font is not refused as another computer.
+    // `\\?\` prefix. Strip only a drive-letter prefix before the network
+    // check, so a local cached font is not refused as another computer.
     let lossy = path.to_string_lossy();
-    let raw: std::borrow::Cow<str> = lossy
-        .strip_prefix(r"\\?\")
-        .map_or_else(|| lossy.clone(), |stripped| stripped.into());
+    let raw: std::borrow::Cow<str> = strip_verbatim_drive(&lossy).into();
     let path = Path::new(raw.as_ref());
     if crate::theme::is_network_path(&raw) {
         return Err(format!("{raw} is on another computer"));
@@ -1009,6 +1019,47 @@ pub(crate) mod tests {
         assert_eq!(staged.families, vec!["Roboto".to_string()]);
         reset_state();
     }
+
+    #[test]
+    fn strip_verbatim_drive_only_before_a_drive_letter() {
+        // Drive-letter verbatim paths lose the prefix; UNC stays a network path.
+        assert_eq!(
+            strip_verbatim_drive(r"\\?\C:\Users\fonts\x.ttf"),
+            r"C:\Users\fonts\x.ttf"
+        );
+        assert_eq!(
+            strip_verbatim_drive(r"\\?\d:\fonts\x.ttf"),
+            r"d:\fonts\x.ttf"
+        );
+        assert_eq!(
+            strip_verbatim_drive(r"\\?\UNC\server\share\x.ttf"),
+            r"\\?\UNC\server\share\x.ttf"
+        );
+        assert_eq!(
+            strip_verbatim_drive(r"C:\Users\fonts\x.ttf"),
+            r"C:\Users\fonts\x.ttf"
+        );
+        assert_eq!(
+            strip_verbatim_drive(r"\\server\share\x.ttf"),
+            r"\\server\share\x.ttf"
+        );
+    }
+
+    #[test]
+    fn stage_from_cache_refuses_a_unc_verbatim_path() {
+        // `\\?\UNC\...` must reach the network check as a UNC path, not become
+        // `UNC\...` after a blind prefix strip.
+        let _guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        reset_state();
+        let dir = tempfile::tempdir().unwrap();
+        let err = match stage_from_cache(Path::new(r"\\?\UNC\server\share\font.ttf"), dir.path()) {
+            Ok(_) => panic!("UNC verbatim path must be refused"),
+            Err(e) => e,
+        };
+        assert!(err.contains("another computer"), "{err}");
+        reset_state();
+    }
+
     #[test]
     fn stage_from_cache_rejects_symlinks_and_junctions() {
         let _guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
